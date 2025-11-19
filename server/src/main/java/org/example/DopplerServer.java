@@ -1,0 +1,282 @@
+package org.example;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+
+/**
+ * UDP сервер для приема и обработки аудио данных от мобильного клиента.
+ * 
+ * Архитектура:
+ * - Главный поток слушает UDP порт и принимает пакеты
+ * - Пакеты помещаются в очередь (producer-consumer pattern)
+ * - Отдельный поток обработки извлекает данные из очереди и выполняет DSP анализ
+ * 
+ * Использование Virtual Threads (Java 21+) для эффективной обработки
+ * множественных соединений без блокировки основного потока.
+ * 
+ * @author Acoustic Radar Team
+ */
+public class DopplerServer {
+    
+    private static final Logger logger = LoggerFactory.getLogger(DopplerServer.class);
+    
+    private static final int SERVER_PORT = 9999;                    // Порт для прослушивания
+    private static final int BUFFER_SIZE = 8192;                    // Размер буфера для UDP пакетов
+    private static final int QUEUE_CAPACITY = 100;                  // Размер очереди пакетов
+    
+    private final DatagramSocket socket;
+    private final SignalProcessor signalProcessor;
+    private final DataRecorder dataRecorder;
+    private final WebVisualization webVisualization;
+    private final BlockingQueue<byte[]> audioQueue;
+    private volatile boolean isRunning;
+    
+    // Статистика
+    private long packetsReceived = 0;
+    private long bytesReceived = 0;
+    private long lastStatsTime = System.currentTimeMillis();
+    
+    /**
+     * Конструктор сервера.
+     * Инициализирует UDP сокет и процессор сигналов.
+     * 
+     * @throws Exception если не удается создать сокет
+     */
+    public DopplerServer() throws Exception {
+        this.socket = new DatagramSocket(SERVER_PORT);
+        this.signalProcessor = new SignalProcessor();
+        this.dataRecorder = new DataRecorder();
+        this.webVisualization = new WebVisualization();
+        this.audioQueue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
+        this.isRunning = false;
+        
+        // Передаем dataRecorder и webVisualization в signalProcessor
+        this.signalProcessor.setDataRecorder(dataRecorder);
+        this.signalProcessor.setWebVisualization(webVisualization);
+        
+        System.out.println("╔════════════════════════════════════════════════════════╗");
+        System.out.println("║     ACOUSTIC DOPPLER RADAR SERVER                     ║");
+        System.out.println("║     Сервер обработки ультразвуковых сигналов          ║");
+        System.out.println("║     Оптимизировано для Samsung Galaxy S24+            ║");
+        System.out.println("╚════════════════════════════════════════════════════════╝");
+        System.out.println();
+        
+        logger.info("UDP сервер запущен на порту: {}", SERVER_PORT);
+        logger.info("Размер буфера: {} байт", BUFFER_SIZE);
+        logger.info("Размер очереди: {} пакетов", QUEUE_CAPACITY);
+        logger.info("Логи сохраняются в: logs/acoustic-radar.log");
+        logger.info("Детекции сохраняются в: logs/detections.log");
+        System.out.println();
+    }
+    
+    /**
+     * Запускает сервер.
+     * Создает два потока:
+     * 1. Поток приема UDP пакетов
+     * 2. Поток обработки аудио данных
+     */
+    public void start() {
+        isRunning = true;
+        
+        // Запускаем веб-интерфейс
+        webVisualization.start();
+        
+        // Запускаем поток обработки аудио (Virtual Thread для эффективности)
+        Thread.ofVirtual().name("audio-processor").start(this::processAudioQueue);
+        
+        // Запускаем поток статистики
+        Thread.ofVirtual().name("stats-reporter").start(this::reportStats);
+        
+        logger.info("✅ Сервер готов к приему данных...");
+        logger.info("⏳ Ожидание подключения клиента...");
+        System.out.println();
+        
+        // Главный цикл приема пакетов
+        receivePackets();
+    }
+    
+    /**
+     * Главный цикл приема UDP пакетов.
+     * Работает в текущем потоке и блокируется на socket.receive().
+     */
+    private void receivePackets() {
+        byte[] buffer = new byte[BUFFER_SIZE];
+        
+        while (isRunning) {
+            try {
+                // Создаем пакет для приема данных
+                DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+                
+                // Блокирующий вызов - ждем входящий пакет
+                socket.receive(packet);
+                
+                // Обновляем статистику
+                packetsReceived++;
+                bytesReceived += packet.getLength();
+                
+                // Копируем данные пакета (т.к. buffer переиспользуется)
+                byte[] audioData = new byte[packet.getLength()];
+                System.arraycopy(packet.getData(), 0, audioData, 0, packet.getLength());
+                
+                // Помещаем в очередь для обработки
+                // Если очередь полна, offer вернет false (не блокируется)
+                if (!audioQueue.offer(audioData)) {
+                    logger.warn("⚠️ Очередь переполнена! Пакет пропущен.");
+                }
+                
+                // Логируем первый полученный пакет и начинаем запись
+                if (packetsReceived == 1) {
+                    InetAddress clientAddress = packet.getAddress();
+                    int clientPort = packet.getPort();
+                    logger.info("📡 Подключен клиент: {}:{}", clientAddress.getHostAddress(), clientPort);
+                    logger.info("🎵 Начинаем обработку аудио потока...");
+                    logger.info("💾 Данные сохраняются в: {}", dataRecorder.getSessionDirectory().toAbsolutePath());
+                    System.out.println();
+                    
+                    // Начинаем запись данных
+                    try {
+                        dataRecorder.startRecording();
+                    } catch (Exception e) {
+                        logger.error("❌ Ошибка запуска записи: {}", e.getMessage());
+                    }
+                }
+                
+            } catch (Exception e) {
+                if (isRunning) {
+                    logger.error("❌ Ошибка приема пакета: {}", e.getMessage());
+                }
+            }
+        }
+    }
+    
+    /**
+     * Поток обработки аудио данных из очереди.
+     * Извлекает пакеты и передает их в SignalProcessor для DSP анализа.
+     */
+    private void processAudioQueue() {
+        logger.info("🔧 Поток обработки аудио запущен");
+        
+        while (isRunning) {
+            try {
+                // Блокирующее извлечение из очереди
+                byte[] audioData = audioQueue.take();
+                
+                // Сохраняем сырые данные
+                try {
+                    dataRecorder.writeAudioData(audioData);
+                } catch (Exception e) {
+                    logger.error("❌ Ошибка записи данных: {}", e.getMessage());
+                }
+                
+                // Передаем данные в процессор сигналов
+                signalProcessor.processAudioBlock(audioData);
+                
+            } catch (InterruptedException e) {
+                if (isRunning) {
+                    logger.warn("⚠️ Поток обработки прерван");
+                }
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Exception e) {
+                logger.error("❌ Ошибка обработки аудио: {}", e.getMessage(), e);
+            }
+        }
+        
+        logger.info("🔧 Поток обработки аудио остановлен");
+    }
+    
+    /**
+     * Поток вывода статистики.
+     * Выводит информацию о скорости приема данных каждые 5 секунд.
+     */
+    private void reportStats() {
+        while (isRunning) {
+            try {
+                Thread.sleep(5000); // Каждые 5 секунд
+                
+                long currentTime = System.currentTimeMillis();
+                long elapsedSeconds = (currentTime - lastStatsTime) / 1000;
+                
+                if (elapsedSeconds > 0 && packetsReceived > 0) {
+                    double mbReceived = bytesReceived / (1024.0 * 1024.0);
+                    double mbPerSecond = mbReceived / elapsedSeconds;
+                    int queueSize = audioQueue.size();
+                    
+                    logger.info("📊 СТАТИСТИКА: Пакетов: {} | Данных: {:.2f} МБ ({:.2f} МБ/с) | Очередь: {}/{} | {}", 
+                               packetsReceived, mbReceived, mbPerSecond, queueSize, QUEUE_CAPACITY,
+                               dataRecorder.getStats());
+                }
+                
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+    }
+    
+    /**
+     * Останавливает сервер и освобождает ресурсы.
+     */
+    public void stop() {
+        logger.info("🛑 Остановка сервера...");
+        isRunning = false;
+        
+        // Останавливаем веб-интерфейс
+        webVisualization.stop();
+        
+        // Останавливаем запись данных
+        try {
+            if (dataRecorder.isRecording()) {
+                dataRecorder.stopRecording();
+            }
+        } catch (Exception e) {
+            logger.error("❌ Ошибка остановки записи: {}", e.getMessage());
+        }
+        
+        if (socket != null && !socket.isClosed()) {
+            socket.close();
+        }
+        
+        logger.info("✅ Сервер остановлен");
+    }
+    
+    /**
+     * Точка входа в приложение.
+     * 
+     * @param args аргументы командной строки (не используются)
+     */
+    public static void main(String[] args) {
+        DopplerServer server = null;
+        
+        try {
+            // Создаем и запускаем сервер
+            server = new DopplerServer();
+            
+            // Добавляем shutdown hook для корректного завершения
+            final DopplerServer finalServer = server;
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                System.out.println("\n⚠️ Получен сигнал завершения...");
+                finalServer.stop();
+            }));
+            
+            // Запускаем сервер (блокирующий вызов)
+            server.start();
+            
+        } catch (Exception e) {
+            System.err.println("❌ КРИТИЧЕСКАЯ ОШИБКА: " + e.getMessage());
+            e.printStackTrace();
+            
+            if (server != null) {
+                server.stop();
+            }
+            
+            System.exit(1);
+        }
+    }
+}
