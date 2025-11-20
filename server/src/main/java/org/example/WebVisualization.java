@@ -254,6 +254,40 @@ public class WebVisualization {
     }
     
     /**
+     * Отправляет обновление карты клиентам.
+     * 
+     * @param mapData данные карты (позиция устройства, стены, объекты, occupancy grid)
+     */
+    public void sendMapUpdate(Map<String, Object> mapData) {
+        if (clients.isEmpty()) {
+            logger.debug("⚠️ Нет подключенных WebSocket клиентов для отправки карты");
+            return;
+        }
+        
+        try {
+            String json = gson.toJson(mapData);
+            logger.debug("📤 Отправка карты {} клиентам (размер: {} байт)", clients.size(), json.length());
+            
+            // Отправляем всем подключенным клиентам
+            int sent = 0;
+            for (WsContext ctx : clients) {
+                try {
+                    ctx.send(json);
+                    sent++;
+                } catch (Exception e) {
+                    logger.error("Ошибка отправки обновления карты клиенту: {}", e.getMessage());
+                }
+            }
+            
+            if (sent > 0) {
+                logger.debug("✅ Карта отправлена {} клиентам", sent);
+            }
+        } catch (Exception e) {
+            logger.error("❌ Ошибка отправки обновления карты: {}", e.getMessage());
+        }
+    }
+    
+    /**
      * Возвращает HTML страницу с визуализацией.
      */
     private String getHtmlPage() {
@@ -403,6 +437,20 @@ public class WebVisualization {
             <div class="chart-container">
                 <div class="chart-title">📊 История Wi-Fi детекций</div>
                 <canvas id="wifiDetectionChart"></canvas>
+            </div>
+        </div>
+        
+        <!-- Карта помещения -->
+        <div class="chart-row">
+            <div class="chart-container" style="grid-column: 1 / -1;">
+                <div class="chart-title">🗺️ Карта помещения (вид сверху)</div>
+                <canvas id="mapCanvas" width="800" height="600" style="border: 2px solid #333; background: white; cursor: move;"></canvas>
+                <div style="margin-top: 10px; display: flex; gap: 20px; justify-content: center;">
+                    <span>🔵 Стены</span>
+                    <span>🔴 Объекты</span>
+                    <span>🟢 Устройство</span>
+                    <span style="color: gray;">━━ Траектория</span>
+                </div>
             </div>
         </div>
         
@@ -560,6 +608,10 @@ public class WebVisualization {
                 updateWiFiMeasurements(data);
             } else if (data.type === 'diagnostics') {
                 updateDiagnostics(data);
+            } else if (data.type === 'map_update') {
+                updateMap(data);
+            } else {
+                console.log('Неизвестный тип сообщения:', data.type);
             }
         };
         
@@ -741,6 +793,164 @@ public class WebVisualization {
             if (data.snr !== undefined) {
                 document.getElementById('snr').textContent = data.snr.toFixed(1);
             }
+        }
+        
+        // Карта
+        const mapCanvas = document.getElementById('mapCanvas');
+        const mapCtx = mapCanvas.getContext('2d');
+        const scale = 50; // пикселей на метр
+        const centerX = mapCanvas.width / 2;
+        const centerY = mapCanvas.height / 2;
+        let trajectory = [];
+        
+        function updateMap(data) {
+            console.log('📍 Обновление карты:', data);
+            console.log('   Позиция устройства:', data.device_position);
+            console.log('   Стен:', data.walls ? data.walls.length : 0);
+            console.log('   Объектов:', data.objects ? data.objects.length : 0);
+            
+            // Очищаем canvas
+            mapCtx.clearRect(0, 0, mapCanvas.width, mapCanvas.height);
+            
+            // Рисуем сетку
+            drawGrid();
+            
+            // Добавляем текущую позицию в траекторию
+            if (data.device_position) {
+                trajectory.push({
+                    x: data.device_position.x,
+                    y: data.device_position.y
+                });
+                if (trajectory.length > 100) trajectory.shift();
+            }
+            
+            // Рисуем траекторию
+            if (trajectory.length > 1) {
+                mapCtx.strokeStyle = 'rgba(128, 128, 128, 0.5)';
+                mapCtx.lineWidth = 2;
+                mapCtx.beginPath();
+                const first = worldToScreen(trajectory[0]);
+                mapCtx.moveTo(first.x, first.y);
+                for (let i = 1; i < trajectory.length; i++) {
+                    const point = worldToScreen(trajectory[i]);
+                    mapCtx.lineTo(point.x, point.y);
+                }
+                mapCtx.stroke();
+            }
+            
+            // Рисуем стены
+            if (data.walls) {
+                mapCtx.strokeStyle = 'blue';
+                mapCtx.lineWidth = 3;
+                data.walls.forEach(wall => {
+                    const start = worldToScreen(wall.start);
+                    const end = worldToScreen(wall.end);
+                    mapCtx.beginPath();
+                    mapCtx.moveTo(start.x, start.y);
+                    mapCtx.lineTo(end.x, end.y);
+                    mapCtx.stroke();
+                    
+                    // Точки на концах
+                    mapCtx.fillStyle = 'blue';
+                    mapCtx.beginPath();
+                    mapCtx.arc(start.x, start.y, 4, 0, Math.PI * 2);
+                    mapCtx.fill();
+                    mapCtx.beginPath();
+                    mapCtx.arc(end.x, end.y, 4, 0, Math.PI * 2);
+                    mapCtx.fill();
+                });
+            }
+            
+            // Рисуем объекты
+            if (data.objects) {
+                mapCtx.fillStyle = 'red';
+                data.objects.forEach(obj => {
+                    const pos = worldToScreen(obj.position);
+                    mapCtx.beginPath();
+                    mapCtx.arc(pos.x, pos.y, 8, 0, Math.PI * 2);
+                    mapCtx.fill();
+                    
+                    // Вектор скорости
+                    if (obj.velocity && (obj.velocity.x !== 0 || obj.velocity.y !== 0)) {
+                        const velEnd = worldToScreen({
+                            x: obj.position.x + obj.velocity.x * 0.5,
+                            y: obj.position.y + obj.velocity.y * 0.5
+                        });
+                        mapCtx.strokeStyle = 'red';
+                        mapCtx.lineWidth = 2;
+                        mapCtx.beginPath();
+                        mapCtx.moveTo(pos.x, pos.y);
+                        mapCtx.lineTo(velEnd.x, velEnd.y);
+                        mapCtx.stroke();
+                    }
+                });
+            }
+            
+            // Рисуем устройство
+            if (data.device_position) {
+                const pos = worldToScreen(data.device_position);
+                drawDevice(pos.x, pos.y, data.device_position.orientation);
+            }
+        }
+        
+        function drawGrid() {
+            mapCtx.strokeStyle = 'rgba(200, 200, 200, 0.3)';
+            mapCtx.lineWidth = 1;
+            
+            // Вертикальные линии (каждый метр)
+            for (let x = -10; x <= 10; x++) {
+                const screenX = centerX + x * scale;
+                mapCtx.beginPath();
+                mapCtx.moveTo(screenX, 0);
+                mapCtx.lineTo(screenX, mapCanvas.height);
+                mapCtx.stroke();
+            }
+            
+            // Горизонтальные линии
+            for (let y = -10; y <= 10; y++) {
+                const screenY = centerY + y * scale;
+                mapCtx.beginPath();
+                mapCtx.moveTo(0, screenY);
+                mapCtx.lineTo(mapCanvas.width, screenY);
+                mapCtx.stroke();
+            }
+            
+            // Оси (жирные)
+            mapCtx.strokeStyle = 'rgba(100, 100, 100, 0.5)';
+            mapCtx.lineWidth = 2;
+            mapCtx.beginPath();
+            mapCtx.moveTo(centerX, 0);
+            mapCtx.lineTo(centerX, mapCanvas.height);
+            mapCtx.moveTo(0, centerY);
+            mapCtx.lineTo(mapCanvas.width, centerY);
+            mapCtx.stroke();
+        }
+        
+        function drawDevice(x, y, orientation) {
+            mapCtx.save();
+            mapCtx.translate(x, y);
+            mapCtx.rotate(orientation * Math.PI / 180);
+            
+            mapCtx.fillStyle = 'green';
+            mapCtx.beginPath();
+            mapCtx.moveTo(20, 0);
+            mapCtx.lineTo(-10, -10);
+            mapCtx.lineTo(-10, 10);
+            mapCtx.closePath();
+            mapCtx.fill();
+            
+            mapCtx.strokeStyle = 'darkgreen';
+            mapCtx.lineWidth = 2;
+            mapCtx.stroke();
+            
+            mapCtx.restore();
+        }
+        
+        function worldToScreen(point) {
+            return {
+                x: centerX + point.x * scale,
+                y: centerY - point.y * scale // Y инвертирован
+            };
         }
     </script>
 </body>

@@ -4,24 +4,28 @@ import 'services/ultrasound_generator.dart';
 import 'services/audio_capture_service.dart';
 import 'services/network_service.dart';
 import 'services/wifi_radar_service.dart';
+import 'services/sensor_fusion_service.dart';
 
 void main() {
   runApp(const AcousticRadarApp());
 }
 
-/// Главное приложение Acoustic Doppler Radar.
+/// Главное приложение Fusion Radar.
 /// 
-/// Превращает смартфон в активный сонар для детекции движения
-/// с использованием эффекта Доплера на ультразвуковых частотах.
+/// Мультимодальная система картографирования помещений:
+/// - Акустический радар (19 кГц) - детекция объектов
+/// - Wi-Fi радар (RTT + RSSI) - детекция стен
+/// - IMU датчики - позиционирование устройства
+/// - SLAM алгоритм - построение карты в реальном времени
 class AcousticRadarApp extends StatelessWidget {
   const AcousticRadarApp({super.key});
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Acoustic Doppler Radar',
+      title: 'Fusion Radar - Картографирование',
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: Colors.blue),
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.purple),
         useMaterial3: true,
       ),
       home: const RadarScreen(),
@@ -29,10 +33,12 @@ class AcousticRadarApp extends StatelessWidget {
   }
 }
 
-/// Главный экран управления радаром.
+/// Главный экран управления Fusion радаром.
 /// 
-/// Позволяет запускать/останавливать систему и настраивать
-/// параметры подключения к серверу.
+/// Позволяет:
+/// - Запускать/останавливать систему картографирования
+/// - Настраивать параметры подключения к серверу
+/// - Просматривать статус работы всех компонентов
 class RadarScreen extends StatefulWidget {
   const RadarScreen({super.key});
 
@@ -46,15 +52,11 @@ class _RadarScreenState extends State<RadarScreen> {
   final AudioCaptureService _audioCaptureService = AudioCaptureService();
   final NetworkService _networkService = NetworkService();
   final WiFiRadarService _wifiRadarService = WiFiRadarService();
+  final SensorFusionService _fusionService = SensorFusionService();
   
   // Состояние системы
   bool _isRadarActive = false;
-  bool _isWiFiRadarActive = false;
   String _statusMessage = 'Готов к запуску';
-  String _wifiStatusMessage = 'Wi-Fi радар готов';
-  
-  // Режим работы
-  String _radarMode = 'acoustic'; // 'acoustic' или 'wifi'
   
   // Настройки подключения
   final TextEditingController _serverAddressController = 
@@ -85,7 +87,7 @@ class _RadarScreenState extends State<RadarScreen> {
     
     // Обновляем статус
     setState(() {
-      _wifiStatusMessage = '📡 Отправка данных... (${data.measurements.length} точек)';
+      _statusMessage = '📡 Wi-Fi: ${data.measurements.length} точек | Акустика: активна';
     });
   }
   
@@ -144,48 +146,103 @@ class _RadarScreenState extends State<RadarScreen> {
     return jsonEncode(data);
   }
   
-  /// Запускает систему радара.
+  /// Запускает систему радара в режиме Fusion.
   /// 
   /// Последовательность запуска:
   /// 1. Подключение к серверу
-  /// 2. Запуск генерации ультразвука (передатчик)
-  /// 3. Запуск захвата аудио (приемник)
+  /// 2. Запуск Sensor Fusion (IMU датчики)
+  /// 3. Запуск акустического радара (ультразвук + захват)
+  /// 4. Запуск Wi-Fi радара
+  /// 5. Объединение всех данных и отправка на сервер
   Future<void> _startRadar() async {
     try {
       setState(() {
         _statusMessage = 'Подключение к серверу...';
       });
       
-      // Подключаемся к серверу
+      // 1. Подключаемся к серверу
       await _networkService.connect(
         _serverAddressController.text,
         int.parse(_serverPortController.text),
       );
       
       setState(() {
-        _statusMessage = 'Запуск ультразвуковой передачи...';
+        _statusMessage = 'Калибровка IMU датчиков...\nПоложите устройство на стол';
       });
       
-      // Запускаем генерацию ультразвука
-      await _ultrasoundGenerator.startTransmission();
+      // 2. Запускаем Sensor Fusion Service (IMU)
+      await _fusionService.start();
+      
+      // Настраиваем callback для отправки fusion данных
+      int packetCount = 0;
+      _fusionService.onFusionData = (fusionData) {
+        // Конвертируем в JSON и отправляем
+        final jsonString = fusionData.toJson();
+        final bytes = utf8.encode(jsonString);
+        
+        packetCount++;
+        
+        // Логируем размер первых 5 пакетов
+        if (packetCount <= 5) {
+          print('📦 Fusion пакет #$packetCount: ${bytes.length} байт');
+          if (bytes.length > 1400) {
+            print('⚠️ ВНИМАНИЕ: Пакет больше 1400 байт! Будет обрезан.');
+          }
+        }
+        
+        // Проверяем размер
+        if (bytes.length > 1400) {
+          print('❌ Ошибка: Fusion пакет слишком большой (${bytes.length} байт)');
+          print('   Пропускаем отправку...');
+          return;
+        }
+        
+        _networkService.sendRawData(bytes);
+      };
       
       setState(() {
-        _statusMessage = 'Запуск захвата аудио...';
+        _statusMessage = 'Запуск акустического радара...';
       });
+      
+      // 3. Запускаем генерацию ультразвука
+      await _ultrasoundGenerator.startTransmission();
       
       // Запускаем захват с микрофона
       await _audioCaptureService.startCapture();
       
       setState(() {
-        _isRadarActive = true;
-        _statusMessage = '✅ Радар активен. Детекция движения...';
+        _statusMessage = 'Запуск Wi-Fi радара...';
       });
       
-      print('🎯 Система Acoustic Doppler Radar запущена');
+      // 4. Запускаем Wi-Fi радар
+      await _wifiRadarService.startScanning();
+      
+      // 5. Связываем данные радаров с fusion сервисом
+      _wifiRadarService.onRadarData = (radarData) {
+        // Обновляем fusion данные
+        _fusionService.updateWiFiData(radarData);
+        
+        // Также отправляем отдельно для веб-графиков
+        _sendWiFiDataToServer(radarData);
+      };
+      
+      setState(() {
+        _isRadarActive = true;
+        _statusMessage = '✅ Fusion радар активен. Создание карты помещения...';
+      });
+      
+      print('🎯 Система Fusion Radar запущена');
+      print('   • IMU датчики: калибровка завершена');
+      print('   • Акустический радар: 19 кГц');
+      print('   • Wi-Fi радар: RTT + RSSI');
+      print('   • Fusion: 10 Гц');
+      print('   • Режим: Картографирование помещения');
     } catch (e) {
       setState(() {
         _statusMessage = '❌ Ошибка: $e';
       });
+      
+      print('❌ Ошибка запуска: $e');
       
       // В случае ошибки останавливаем все компоненты
       await _stopRadar();
@@ -196,8 +253,10 @@ class _RadarScreenState extends State<RadarScreen> {
   Future<void> _stopRadar() async {
     try {
       // Останавливаем все компоненты
+      await _fusionService.stop();
       await _audioCaptureService.stopCapture();
       await _ultrasoundGenerator.stopTransmission();
+      await _wifiRadarService.stopScanning();
       await _networkService.disconnect();
       
       setState(() {
@@ -205,77 +264,10 @@ class _RadarScreenState extends State<RadarScreen> {
         _statusMessage = 'Радар остановлен';
       });
       
-      print('🛑 Система Acoustic Doppler Radar остановлена');
+      print('🛑 Система Fusion Radar остановлена');
     } catch (e) {
       setState(() {
         _statusMessage = '❌ Ошибка остановки: $e';
-      });
-    }
-  }
-  
-  /// Запускает Wi-Fi радар
-  Future<void> _startWiFiRadar() async {
-    try {
-      setState(() {
-        _wifiStatusMessage = 'Проверка доступности Wi-Fi RTT...';
-      });
-      
-      // Проверяем доступность
-      final available = await _wifiRadarService.isAvailable();
-      if (!available) {
-        setState(() {
-          _wifiStatusMessage = '❌ Wi-Fi RTT недоступен на этом устройстве';
-        });
-        return;
-      }
-      
-      setState(() {
-        _wifiStatusMessage = 'Подключение к серверу...';
-      });
-      
-      // Подключаемся к серверу
-      await _networkService.connect(
-        _serverAddressController.text,
-        int.parse(_serverPortController.text),
-      );
-      
-      setState(() {
-        _wifiStatusMessage = 'Запуск Wi-Fi сканирования...';
-      });
-      
-      // Запускаем Wi-Fi радар
-      await _wifiRadarService.startScanning();
-      
-      setState(() {
-        _isWiFiRadarActive = true;
-        _wifiStatusMessage = '✅ Wi-Fi радар активен. Детекция движения...';
-      });
-      
-      print('📡 Wi-Fi Radar запущен');
-    } catch (e) {
-      setState(() {
-        _wifiStatusMessage = '❌ Ошибка: $e';
-      });
-      
-      await _stopWiFiRadar();
-    }
-  }
-  
-  /// Останавливает Wi-Fi радар
-  Future<void> _stopWiFiRadar() async {
-    try {
-      await _wifiRadarService.stopScanning();
-      await _networkService.disconnect();
-      
-      setState(() {
-        _isWiFiRadarActive = false;
-        _wifiStatusMessage = 'Wi-Fi радар остановлен';
-      });
-      
-      print('🛑 Wi-Fi Radar остановлен');
-    } catch (e) {
-      setState(() {
-        _wifiStatusMessage = '❌ Ошибка остановки: $e';
       });
     }
   }
@@ -285,7 +277,7 @@ class _RadarScreenState extends State<RadarScreen> {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        title: const Text('Acoustic Doppler Radar'),
+        title: const Text('🗺️ Fusion Radar - Картографирование'),
       ),
       body: SingleChildScrollView(
         child: Padding(
@@ -293,92 +285,28 @@ class _RadarScreenState extends State<RadarScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-            // Переключатель режима
+            // Индикатор состояния радара
             Card(
-              color: Colors.blue[50],
+              color: _isRadarActive ? Colors.green[100] : Colors.grey[200],
               child: Padding(
                 padding: const EdgeInsets.all(16.0),
                 child: Column(
                   children: [
-                    Text(
-                      'Режим работы',
-                      style: Theme.of(context).textTheme.titleMedium,
+                    Icon(
+                      _isRadarActive ? Icons.radar : Icons.radar_outlined,
+                      size: 64,
+                      color: _isRadarActive ? Colors.green : Colors.grey,
                     ),
-                    const SizedBox(height: 12),
-                    SegmentedButton<String>(
-                      segments: const [
-                        ButtonSegment(
-                          value: 'acoustic',
-                          label: Text('🔊 Акустика'),
-                          icon: Icon(Icons.graphic_eq),
-                        ),
-                        ButtonSegment(
-                          value: 'wifi',
-                          label: Text('📡 Wi-Fi'),
-                          icon: Icon(Icons.wifi),
-                        ),
-                      ],
-                      selected: {_radarMode},
-                      onSelectionChanged: (Set<String> newSelection) {
-                        setState(() {
-                          _radarMode = newSelection.first;
-                        });
-                      },
+                    const SizedBox(height: 8),
+                    Text(
+                      _statusMessage,
+                      style: Theme.of(context).textTheme.titleMedium,
+                      textAlign: TextAlign.center,
                     ),
                   ],
                 ),
               ),
             ),
-            
-            const SizedBox(height: 16),
-            
-            // Индикатор состояния акустического радара
-            if (_radarMode == 'acoustic')
-              Card(
-                color: _isRadarActive ? Colors.green[100] : Colors.grey[200],
-                child: Padding(
-                  padding: const EdgeInsets.all(16.0),
-                  child: Column(
-                    children: [
-                      Icon(
-                        _isRadarActive ? Icons.radar : Icons.radar_outlined,
-                        size: 64,
-                        color: _isRadarActive ? Colors.green : Colors.grey,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        _statusMessage,
-                        style: Theme.of(context).textTheme.titleMedium,
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            
-            // Индикатор состояния Wi-Fi радара
-            if (_radarMode == 'wifi')
-              Card(
-                color: _isWiFiRadarActive ? Colors.blue[100] : Colors.grey[200],
-                child: Padding(
-                  padding: const EdgeInsets.all(16.0),
-                  child: Column(
-                    children: [
-                      Icon(
-                        _isWiFiRadarActive ? Icons.wifi : Icons.wifi_outlined,
-                        size: 64,
-                        color: _isWiFiRadarActive ? Colors.blue : Colors.grey,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        _wifiStatusMessage,
-                        style: Theme.of(context).textTheme.titleMedium,
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
             
             const SizedBox(height: 24),
             
@@ -427,29 +355,16 @@ class _RadarScreenState extends State<RadarScreen> {
                     ),
                     const SizedBox(height: 8),
                     _buildInfoRow('Устройство', 'Samsung Galaxy S24+'),
-                    if (_radarMode == 'acoustic') ...[
-                      _buildInfoRow('Несущая частота', '19 кГц'),
-                      _buildInfoRow('Частота дискретизации', '48 кГц'),
-                      _buildInfoRow('Формат аудио', '16-bit PCM Mono'),
-                      _buildInfoRow('Протокол', 'UDP'),
-                      const SizedBox(height: 8),
-                      const Text(
-                        '💡 Совет: Установите громкость 70-80% для оптимальной работы',
-                        style: TextStyle(fontSize: 12, fontStyle: FontStyle.italic),
-                      ),
-                    ],
-                    if (_radarMode == 'wifi') ...[
-                      _buildInfoRow('Технология', 'Wi-Fi RTT (802.11mc)'),
-                      _buildInfoRow('Частоты', '2.4 / 5 / 6 ГГц'),
-                      _buildInfoRow('Точность', '±1-2 метра'),
-                      _buildInfoRow('Дальность', 'до 100 метров'),
-                      _buildInfoRow('Частота сканирования', '10 Гц'),
-                      const SizedBox(height: 8),
-                      const Text(
-                        '💡 Совет: Убедитесь, что роутер поддерживает 802.11mc (Wi-Fi RTT)',
-                        style: TextStyle(fontSize: 12, fontStyle: FontStyle.italic),
-                      ),
-                    ],
+                    _buildInfoRow('Режим', 'Fusion (Акустика + Wi-Fi + IMU)'),
+                    _buildInfoRow('Акустика', '19 кГц, ±1 см, 1-2 м'),
+                    _buildInfoRow('Wi-Fi', '2.4/5/6 ГГц, ±1-2 м, до 100 м'),
+                    _buildInfoRow('IMU', 'Акселерометр + Гироскоп + Магнетометр'),
+                    _buildInfoRow('Алгоритмы', 'SLAM + Kalman Filter + RANSAC'),
+                    const SizedBox(height: 8),
+                    const Text(
+                      '💡 Совет: Установите громкость 70-80% и медленно перемещайтесь по комнате',
+                      style: TextStyle(fontSize: 12, fontStyle: FontStyle.italic),
+                    ),
                   ],
                 ),
               ),
@@ -458,43 +373,23 @@ class _RadarScreenState extends State<RadarScreen> {
             const SizedBox(height: 24),
             
             // Кнопка управления
-            if (_radarMode == 'acoustic')
-              ElevatedButton(
-                onPressed: _isRadarActive ? _stopRadar : _startRadar,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: _isRadarActive ? Colors.red : Colors.green,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
-                  minimumSize: const Size(double.infinity, 50),
-                ),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    _isRadarActive ? 'ОСТАНОВИТЬ РАДАР' : 'ЗАПУСТИТЬ РАДАР',
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                    textAlign: TextAlign.center,
-                  ),
+            ElevatedButton(
+              onPressed: _isRadarActive ? _stopRadar : _startRadar,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isRadarActive ? Colors.red : Colors.green,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
+                minimumSize: const Size(double.infinity, 50),
+              ),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  _isRadarActive ? 'ОСТАНОВИТЬ РАДАР' : 'ЗАПУСТИТЬ РАДАР',
+                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  textAlign: TextAlign.center,
                 ),
               ),
-            
-            if (_radarMode == 'wifi')
-              ElevatedButton(
-                onPressed: _isWiFiRadarActive ? _stopWiFiRadar : _startWiFiRadar,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: _isWiFiRadarActive ? Colors.red : Colors.blue,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
-                  minimumSize: const Size(double.infinity, 50),
-                ),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    _isWiFiRadarActive ? 'ОСТАНОВИТЬ Wi-Fi' : 'ЗАПУСТИТЬ Wi-Fi',
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                    textAlign: TextAlign.center,
-                  ),
-                ),
-              ),
+            ),
               
               const SizedBox(height: 16),
             ],
@@ -520,6 +415,7 @@ class _RadarScreenState extends State<RadarScreen> {
   
   @override
   void dispose() {
+    _fusionService.dispose();
     _ultrasoundGenerator.dispose();
     _audioCaptureService.dispose();
     _networkService.dispose();

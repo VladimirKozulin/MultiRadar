@@ -33,6 +33,7 @@ public class DopplerServer {
     private final DatagramSocket socket;
     private final SignalProcessor signalProcessor;
     private final WiFiRadarProcessor wifiRadarProcessor;
+    private final FusionProcessor fusionProcessor;
     private final DataRecorder dataRecorder;
     private final WebVisualization webVisualization;
     private final BlockingQueue<byte[]> audioQueue;
@@ -53,6 +54,7 @@ public class DopplerServer {
         this.socket = new DatagramSocket(SERVER_PORT);
         this.signalProcessor = new SignalProcessor();
         this.wifiRadarProcessor = new WiFiRadarProcessor();
+        this.fusionProcessor = new FusionProcessor();
         this.dataRecorder = new DataRecorder();
         this.webVisualization = new WebVisualization();
         this.audioQueue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
@@ -63,12 +65,15 @@ public class DopplerServer {
         this.signalProcessor.setWebVisualization(webVisualization);
         this.wifiRadarProcessor.setDataRecorder(dataRecorder);
         this.wifiRadarProcessor.setWebVisualization(webVisualization);
+        this.fusionProcessor.setDataRecorder(dataRecorder);
+        this.fusionProcessor.setWebVisualization(webVisualization);
         
         System.out.println("╔════════════════════════════════════════════════════════╗");
         System.out.println("║     ACOUSTIC DOPPLER RADAR SERVER                     ║");
         System.out.println("║     Мультимодальная система детекции движения         ║");
         System.out.println("║     • Акустический радар (19 кГц)                     ║");
         System.out.println("║     • Wi-Fi радар (2.4/5/6 ГГц)                       ║");
+        System.out.println("║     • Fusion Mapping (SLAM + Occupancy Grid)          ║");
         System.out.println("║     Оптимизировано для Samsung Galaxy S24+            ║");
         System.out.println("╚════════════════════════════════════════════════════════╝");
         System.out.println();
@@ -131,18 +136,29 @@ public class DopplerServer {
                 System.arraycopy(packet.getData(), 0, audioData, 0, packet.getLength());
                 
                 // Проверяем тип данных (первые байты могут содержать маркер)
-                // Если это JSON (начинается с '{'), обрабатываем как Wi-Fi данные
+                // Если это JSON (начинается с '{'), обрабатываем как структурированные данные
                 if (audioData.length > 0 && audioData[0] == '{') {
-                    // Wi-Fi пакет
                     try {
                         String jsonData = new String(audioData, "UTF-8");
-                        logger.debug("📡 Получен Wi-Fi пакет: {} байт", audioData.length);
-                        Thread.ofVirtual().start(() -> wifiRadarProcessor.processWiFiPacket(jsonData));
+                        
+                        // Определяем тип пакета по содержимому
+                        if (jsonData.contains("\"type\":\"fusion_data\"")) {
+                            // Fusion пакет (объединенные данные)
+                            logger.info("🔀 Получен Fusion пакет: {} байт", audioData.length);
+                            Thread.ofVirtual().start(() -> fusionProcessor.processFusionPacket(jsonData));
+                        } else if (jsonData.contains("\"type\":\"wifi_radar\"")) {
+                            // Wi-Fi пакет
+                            logger.debug("📡 Получен Wi-Fi пакет: {} байт", audioData.length);
+                            Thread.ofVirtual().start(() -> wifiRadarProcessor.processWiFiPacket(jsonData));
+                        } else {
+                            logger.warn("⚠️ Неизвестный тип JSON пакета: {}", 
+                                       jsonData.length() > 100 ? jsonData.substring(0, 100) + "..." : jsonData);
+                        }
                     } catch (Exception e) {
-                        logger.error("❌ Ошибка обработки Wi-Fi пакета: {}", e.getMessage());
+                        logger.error("❌ Ошибка обработки JSON пакета: {}", e.getMessage());
                     }
                 } else {
-                    // Акустический пакет
+                    // Акустический пакет (сырые PCM данные)
                     // Помещаем в очередь для обработки
                     // Если очередь полна, offer вернет false (не блокируется)
                     if (!audioQueue.offer(audioData)) {
@@ -233,6 +249,7 @@ public class DopplerServer {
                                packetsReceived, mbReceived, mbPerSecond, queueSize, QUEUE_CAPACITY);
                     logger.info("   Акустика: {}", signalProcessor.getStats());
                     logger.info("   Wi-Fi: {}", wifiRadarProcessor.getStats());
+                    logger.info("   Fusion: {}", fusionProcessor.getStats());
                     logger.info("   Запись: {}", dataRecorder.getStats());
                 }
                 
