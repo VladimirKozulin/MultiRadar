@@ -194,6 +194,33 @@ public class WebVisualization {
     }
     
     /**
+     * Отправляет событие детекции движения через Wi-Fi.
+     * 
+     * @param analysis результат анализа движения
+     */
+    public void sendWiFiDetection(org.example.WiFiRadarProcessor.MotionAnalysis analysis) {
+        if (clients.isEmpty()) return;
+        
+        Map<String, Object> data = new HashMap<>();
+        data.put("type", "wifi_detection");
+        data.put("direction", analysis.direction);
+        data.put("intensity", analysis.intensity);
+        data.put("distanceChange", analysis.distanceChange);
+        data.put("rssiChange", analysis.rssiChange);
+        data.put("affectedAPs", analysis.affectedAPs);
+        data.put("timestamp", System.currentTimeMillis());
+        
+        String json = gson.toJson(data);
+        clients.forEach(ctx -> {
+            try {
+                ctx.send(json);
+            } catch (Exception e) {
+                logger.error("Ошибка отправки Wi-Fi детекции клиенту: {}", e.getMessage());
+            }
+        });
+    }
+    
+    /**
      * Возвращает HTML страницу с визуализацией.
      */
     private String getHtmlPage() {

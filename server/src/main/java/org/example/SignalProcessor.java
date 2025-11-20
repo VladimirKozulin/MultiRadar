@@ -403,4 +403,11 @@ public class SignalProcessor {
         
         System.out.println("===========================\n");
     }
+    
+    /**
+     * Возвращает статистику обработки
+     */
+    public String getStats() {
+        return String.format("Блоков: %d", processedBlocks);
+    }
 }

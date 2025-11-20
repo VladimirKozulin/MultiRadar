@@ -158,8 +158,38 @@ public class DataRecorder {
         double elapsedSec = elapsedMs / 1000.0;
         
         String logEntry = String.format(
-            "[%.3f сек] ДВИЖЕНИЕ: %s | Несущая: %.1f | Верхняя: %.1f | Нижняя: %.1f%n",
+            "[%.3f сек] АКУСТИКА: %s | Несущая: %.1f | Верхняя: %.1f | Нижняя: %.1f%n",
             elapsedSec, direction, carrierMagnitude, upperSideband, lowerSideband
+        );
+        
+        logWriter.write(logEntry);
+        logWriter.flush();
+    }
+    
+    /**
+     * Записывает событие детекции движения через Wi-Fi в лог.
+     * 
+     * @param direction направление движения
+     * @param intensity интенсивность движения (0-1)
+     * @param distanceChange изменение расстояния (м)
+     * @param rssiChange изменение RSSI (dBm)
+     * @param affectedAPs затронутые точки доступа
+     * @throws IOException если не удается записать
+     */
+    public void logWiFiDetection(String direction, double intensity, 
+                                 double distanceChange, double rssiChange,
+                                 java.util.List<String> affectedAPs) throws IOException {
+        if (!isRecording || logWriter == null) {
+            return;
+        }
+        
+        long elapsedMs = System.currentTimeMillis() - sessionStartTime;
+        double elapsedSec = elapsedMs / 1000.0;
+        
+        String logEntry = String.format(
+            "[%.3f сек] Wi-Fi: %s | Интенсивность: %.0f%% | Δd: %.2f м | ΔRSSI: %.1f dBm | Точки: %s%n",
+            elapsedSec, direction, intensity * 100, distanceChange, rssiChange, 
+            String.join(", ", affectedAPs)
         );
         
         logWriter.write(logEntry);

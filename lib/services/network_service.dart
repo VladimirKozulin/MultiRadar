@@ -48,6 +48,46 @@ class NetworkService {
     }
   }
   
+  /// Отправляет сырые данные на сервер (универсальный метод).
+  /// 
+  /// [data] - любые данные для отправки.
+  Future<void> sendRawData(List<int> data) async {
+    if (!_isConnected || _udpSender == null) {
+      print('⚠️ Нет соединения с сервером');
+      return;
+    }
+    
+    try {
+      final destination = Endpoint.unicast(
+        InternetAddress(_serverAddress!),
+        port: Port(_serverPort!),
+      );
+      
+      final Uint8List bytes = Uint8List.fromList(data);
+      
+      // Если данные больше максимального размера пакета, разбиваем на части
+      if (bytes.length <= maxPacketSize) {
+        await _udpSender!.send(bytes, destination);
+        _packetsSent++;
+        _bytesSent += bytes.length;
+      } else {
+        int offset = 0;
+        while (offset < bytes.length) {
+          final int chunkSize = (bytes.length - offset).clamp(0, maxPacketSize);
+          final Uint8List chunk = bytes.sublist(offset, offset + chunkSize);
+          
+          await _udpSender!.send(chunk, destination);
+          _packetsSent++;
+          _bytesSent += chunk.length;
+          
+          offset += chunkSize;
+        }
+      }
+    } catch (e) {
+      print('❌ Ошибка отправки данных: $e');
+    }
+  }
+  
   /// Отправляет аудио данные на сервер.
   /// 
   /// [audioData] - сырые PCM данные с микрофона.

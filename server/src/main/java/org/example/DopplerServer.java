@@ -32,6 +32,7 @@ public class DopplerServer {
     
     private final DatagramSocket socket;
     private final SignalProcessor signalProcessor;
+    private final WiFiRadarProcessor wifiRadarProcessor;
     private final DataRecorder dataRecorder;
     private final WebVisualization webVisualization;
     private final BlockingQueue<byte[]> audioQueue;
@@ -51,18 +52,23 @@ public class DopplerServer {
     public DopplerServer() throws Exception {
         this.socket = new DatagramSocket(SERVER_PORT);
         this.signalProcessor = new SignalProcessor();
+        this.wifiRadarProcessor = new WiFiRadarProcessor();
         this.dataRecorder = new DataRecorder();
         this.webVisualization = new WebVisualization();
         this.audioQueue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
         this.isRunning = false;
         
-        // Передаем dataRecorder и webVisualization в signalProcessor
+        // Передаем dataRecorder и webVisualization в процессоры
         this.signalProcessor.setDataRecorder(dataRecorder);
         this.signalProcessor.setWebVisualization(webVisualization);
+        this.wifiRadarProcessor.setDataRecorder(dataRecorder);
+        this.wifiRadarProcessor.setWebVisualization(webVisualization);
         
         System.out.println("╔════════════════════════════════════════════════════════╗");
         System.out.println("║     ACOUSTIC DOPPLER RADAR SERVER                     ║");
-        System.out.println("║     Сервер обработки ультразвуковых сигналов          ║");
+        System.out.println("║     Мультимодальная система детекции движения         ║");
+        System.out.println("║     • Акустический радар (19 кГц)                     ║");
+        System.out.println("║     • Wi-Fi радар (2.4/5/6 ГГц)                       ║");
         System.out.println("║     Оптимизировано для Samsung Galaxy S24+            ║");
         System.out.println("╚════════════════════════════════════════════════════════╝");
         System.out.println();
@@ -124,10 +130,24 @@ public class DopplerServer {
                 byte[] audioData = new byte[packet.getLength()];
                 System.arraycopy(packet.getData(), 0, audioData, 0, packet.getLength());
                 
-                // Помещаем в очередь для обработки
-                // Если очередь полна, offer вернет false (не блокируется)
-                if (!audioQueue.offer(audioData)) {
-                    logger.warn("⚠️ Очередь переполнена! Пакет пропущен.");
+                // Проверяем тип данных (первые байты могут содержать маркер)
+                // Если это JSON (начинается с '{'), обрабатываем как Wi-Fi данные
+                if (audioData.length > 0 && audioData[0] == '{') {
+                    // Wi-Fi пакет
+                    try {
+                        String jsonData = new String(audioData, "UTF-8");
+                        logger.debug("📡 Получен Wi-Fi пакет: {} байт", audioData.length);
+                        Thread.ofVirtual().start(() -> wifiRadarProcessor.processWiFiPacket(jsonData));
+                    } catch (Exception e) {
+                        logger.error("❌ Ошибка обработки Wi-Fi пакета: {}", e.getMessage());
+                    }
+                } else {
+                    // Акустический пакет
+                    // Помещаем в очередь для обработки
+                    // Если очередь полна, offer вернет false (не блокируется)
+                    if (!audioQueue.offer(audioData)) {
+                        logger.warn("⚠️ Очередь переполнена! Пакет пропущен.");
+                    }
                 }
                 
                 // Логируем первый полученный пакет и начинаем запись
@@ -208,9 +228,12 @@ public class DopplerServer {
                     double mbPerSecond = mbReceived / elapsedSeconds;
                     int queueSize = audioQueue.size();
                     
-                    logger.info("📊 СТАТИСТИКА: Пакетов: {} | Данных: {:.2f} МБ ({:.2f} МБ/с) | Очередь: {}/{} | {}", 
-                               packetsReceived, mbReceived, mbPerSecond, queueSize, QUEUE_CAPACITY,
-                               dataRecorder.getStats());
+                    logger.info("📊 СТАТИСТИКА:");
+                    logger.info("   UDP: Пакетов: {} | Данных: {:.2f} МБ ({:.2f} МБ/с) | Очередь: {}/{}", 
+                               packetsReceived, mbReceived, mbPerSecond, queueSize, QUEUE_CAPACITY);
+                    logger.info("   Акустика: {}", signalProcessor.getStats());
+                    logger.info("   Wi-Fi: {}", wifiRadarProcessor.getStats());
+                    logger.info("   Запись: {}", dataRecorder.getStats());
                 }
                 
             } catch (InterruptedException e) {
