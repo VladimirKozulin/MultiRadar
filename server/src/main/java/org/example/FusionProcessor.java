@@ -366,11 +366,18 @@ public class FusionProcessor {
     private void processAcousticForObjects(DevicePosition devicePos, AcousticMeasurement measurement) {
         // Вычисляем позицию отражателя в мировых координатах
         double distance = measurement.distanceCm / 100.0; // см → м
-        double angle = measurement.angle; // Угол относительно устройства
+        
+        // ВАЖНО: Используем ориентацию устройства для 360° сканирования!
+        // Даже если телефон неподвижен, его ориентация меняется
+        double angle = measurement.angle; // Угол относительно устройства (обычно 0° - прямо вперед)
         
         double worldAngle = devicePos.orientation + angle;
         double reflectorX = devicePos.x + distance * Math.cos(Math.toRadians(worldAngle));
         double reflectorY = devicePos.y + distance * Math.sin(Math.toRadians(worldAngle));
+        
+        logger.debug("📐 Ориентация устройства: {}°, мировой угол: {}°", 
+                    String.format("%.1f", devicePos.orientation),
+                    String.format("%.1f", worldAngle));
         
         // Вычисляем скорость из Доплера
         double speedOfSound = 343.0; // м/с
@@ -408,12 +415,14 @@ public class FusionProcessor {
             // Вычисляем вес акустического измерения
             double acousticWeight = getAcousticWeight(measurement);
             
-            logger.info("🧱 СТЕНА обнаружена: позиция ({}, {}), расстояние: {}м, детекций: {}, вес: {}", 
+            logger.info("🧱 СТЕНА: позиция ({}, {}), расстояние: {}м, угол: {}°, детекций: {}, вес: {}", 
                         String.format("%.2f", reflectorX), String.format("%.2f", reflectorY), 
-                        String.format("%.2f", distance), count,
+                        String.format("%.2f", distance), 
+                        String.format("%.1f", worldAngle),
+                        count,
                         String.format("%.2f", acousticWeight));
             
-            // Каждые 25 пакетов пытаемся выделить стены (чаще, чем раньше)
+            // Каждые 25 пакетов пытаемся выделить стены
             if (fusionPacketsProcessed % 25 == 0) {
                 detectWallsRANSAC();
             }
