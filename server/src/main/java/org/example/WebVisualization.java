@@ -458,6 +458,7 @@ public class WebVisualization {
                         <button onclick="zoomOut()" style="padding: 5px 15px; cursor: pointer;">🔍 -</button>
                         <button onclick="clearTrajectory()" style="padding: 5px 15px; cursor: pointer;">🗑️ Очистить</button>
                         <span id="mapScale" style="padding: 5px 10px; background: #f0f0f0; border-radius: 4px;">Масштаб: 10x</span>
+                        <span id="mapInfo" style="padding: 5px 10px; background: #e3f2fd; border-radius: 4px; font-size: 11px;">Позиция: (0.0, 0.0)</span>
                     </div>
                 </div>
                 <div style="margin-top: 5px; text-align: center; color: #666; font-size: 12px;">
@@ -815,6 +816,8 @@ public class WebVisualization {
         let mapOffsetY = 0;
         let trajectory = [];
         let autoCenter = true; // Автоматическое центрирование
+        let smoothedDevicePos = null; // Сглаженная позиция устройства
+        const smoothingFactor = 0.3; // Коэффициент сглаживания (0-1)
         
         // Управление мышью
         let isDragging = false;
@@ -847,7 +850,7 @@ public class WebVisualization {
             e.preventDefault();
             const delta = e.deltaY > 0 ? 0.9 : 1.1;
             mapScale *= delta;
-            mapScale = Math.max(1, Math.min(100, mapScale)); // Ограничиваем 1-100
+            mapScale = Math.max(0.5, Math.min(500, mapScale)); // Ограничиваем 0.5-500
             updateScaleDisplay();
         });
         
@@ -867,7 +870,7 @@ public class WebVisualization {
         
         function zoomOut() {
             mapScale *= 0.8;
-            mapScale = Math.max(1, mapScale);
+            mapScale = Math.max(0.5, mapScale);
             updateScaleDisplay();
         }
         
@@ -877,6 +880,11 @@ public class WebVisualization {
         
         function updateScaleDisplay() {
             document.getElementById('mapScale').textContent = 'Масштаб: ' + mapScale.toFixed(1) + 'x';
+            if (smoothedDevicePos) {
+                document.getElementById('mapInfo').textContent = 
+                    'Позиция: (' + smoothedDevicePos.x.toFixed(2) + 'm, ' + smoothedDevicePos.y.toFixed(2) + 'm) | ' +
+                    'Угол: ' + smoothedDevicePos.orientation.toFixed(1) + '°';
+            }
         }
         
         function updateMap(data) {
@@ -885,10 +893,26 @@ public class WebVisualization {
             console.log('   Стен:', data.walls ? data.walls.length : 0);
             console.log('   Объектов:', data.objects ? data.objects.length : 0);
             
-            // Автоматическое центрирование на устройстве
-            if (autoCenter && data.device_position) {
-                mapOffsetX = -data.device_position.x * mapScale;
-                mapOffsetY = data.device_position.y * mapScale;
+            // Сглаживание позиции устройства
+            if (data.device_position) {
+                if (smoothedDevicePos === null) {
+                    smoothedDevicePos = {
+                        x: data.device_position.x,
+                        y: data.device_position.y,
+                        orientation: data.device_position.orientation
+                    };
+                } else {
+                    // Экспоненциальное сглаживание
+                    smoothedDevicePos.x = smoothedDevicePos.x * (1 - smoothingFactor) + data.device_position.x * smoothingFactor;
+                    smoothedDevicePos.y = smoothedDevicePos.y * (1 - smoothingFactor) + data.device_position.y * smoothingFactor;
+                    smoothedDevicePos.orientation = smoothedDevicePos.orientation * (1 - smoothingFactor) + data.device_position.orientation * smoothingFactor;
+                }
+            }
+            
+            // Автоматическое центрирование на устройстве (используем сглаженную позицию)
+            if (autoCenter && smoothedDevicePos) {
+                mapOffsetX = -smoothedDevicePos.x * mapScale;
+                mapOffsetY = smoothedDevicePos.y * mapScale;
             }
             
             // Очищаем canvas
@@ -897,13 +921,21 @@ public class WebVisualization {
             // Рисуем сетку
             drawGrid();
             
-            // Добавляем текущую позицию в траекторию
-            if (data.device_position) {
-                trajectory.push({
-                    x: data.device_position.x,
-                    y: data.device_position.y
-                });
-                if (trajectory.length > 100) trajectory.shift();
+            // Добавляем текущую позицию в траекторию (используем сглаженную)
+            if (smoothedDevicePos) {
+                // Добавляем только если переместились достаточно далеко (> 5 см)
+                const lastPoint = trajectory.length > 0 ? trajectory[trajectory.length - 1] : null;
+                const distance = lastPoint ? 
+                    Math.sqrt(Math.pow(smoothedDevicePos.x - lastPoint.x, 2) + Math.pow(smoothedDevicePos.y - lastPoint.y, 2)) : 
+                    999;
+                
+                if (distance > 0.05) { // 5 см
+                    trajectory.push({
+                        x: smoothedDevicePos.x,
+                        y: smoothedDevicePos.y
+                    });
+                    if (trajectory.length > 200) trajectory.shift();
+                }
             }
             
             // Рисуем траекторию
@@ -968,42 +1000,64 @@ public class WebVisualization {
                 });
             }
             
-            // Рисуем устройство
-            if (data.device_position) {
-                const pos = worldToScreen(data.device_position);
-                drawDevice(pos.x, pos.y, data.device_position.orientation);
+            // Рисуем устройство (используем сглаженную позицию)
+            if (smoothedDevicePos) {
+                const pos = worldToScreen(smoothedDevicePos);
+                drawDevice(pos.x, pos.y, smoothedDevicePos.orientation);
             }
+            
+            // Обновляем информацию
+            updateScaleDisplay();
         }
         
         function drawGrid() {
             const centerX = mapCanvas.width / 2;
             const centerY = mapCanvas.height / 2;
             
-            mapCtx.strokeStyle = 'rgba(200, 200, 200, 0.3)';
-            mapCtx.lineWidth = 1;
-            
             // Вычисляем диапазон видимых метров
             const visibleRange = Math.ceil(Math.max(mapCanvas.width, mapCanvas.height) / mapScale / 2) + 5;
             
-            // Вертикальные линии (каждый метр)
-            for (let x = -visibleRange; x <= visibleRange; x++) {
+            // Определяем шаг сетки в зависимости от масштаба
+            let gridStep = 1; // метры
+            if (mapScale < 5) gridStep = 5;
+            else if (mapScale < 2) gridStep = 10;
+            else if (mapScale > 50) gridStep = 0.5;
+            else if (mapScale > 100) gridStep = 0.1;
+            
+            mapCtx.strokeStyle = 'rgba(200, 200, 200, 0.3)';
+            mapCtx.lineWidth = 1;
+            mapCtx.fillStyle = 'rgba(100, 100, 100, 0.7)';
+            mapCtx.font = '10px Arial';
+            
+            // Вертикальные линии с метражом
+            for (let x = -visibleRange; x <= visibleRange; x += gridStep) {
                 const screenX = centerX + mapOffsetX + x * mapScale;
                 if (screenX >= 0 && screenX <= mapCanvas.width) {
                     mapCtx.beginPath();
                     mapCtx.moveTo(screenX, 0);
                     mapCtx.lineTo(screenX, mapCanvas.height);
                     mapCtx.stroke();
+                    
+                    // Подписи (каждые 5 линий или если шаг >= 5)
+                    if (x % (gridStep >= 5 ? gridStep : 5) === 0 && x !== 0) {
+                        mapCtx.fillText(x + 'm', screenX + 2, 15);
+                    }
                 }
             }
             
-            // Горизонтальные линии
-            for (let y = -visibleRange; y <= visibleRange; y++) {
+            // Горизонтальные линии с метражом
+            for (let y = -visibleRange; y <= visibleRange; y += gridStep) {
                 const screenY = centerY + mapOffsetY - y * mapScale;
                 if (screenY >= 0 && screenY <= mapCanvas.height) {
                     mapCtx.beginPath();
                     mapCtx.moveTo(0, screenY);
                     mapCtx.lineTo(mapCanvas.width, screenY);
                     mapCtx.stroke();
+                    
+                    // Подписи
+                    if (y % (gridStep >= 5 ? gridStep : 5) === 0 && y !== 0) {
+                        mapCtx.fillText(y + 'm', 5, screenY - 2);
+                    }
                 }
             }
             
@@ -1018,6 +1072,11 @@ public class WebVisualization {
             mapCtx.moveTo(0, axisY);
             mapCtx.lineTo(mapCanvas.width, axisY);
             mapCtx.stroke();
+            
+            // Подписи осей
+            mapCtx.fillStyle = 'rgba(0, 0, 0, 0.8)';
+            mapCtx.font = 'bold 12px Arial';
+            mapCtx.fillText('0m', axisX + 5, axisY - 5);
         }
         
         function drawDevice(x, y, orientation) {

@@ -41,6 +41,12 @@ class SensorFusionService {
   final List<AccelerometerEvent> _accelCalibration = [];
   final List<GyroscopeEvent> _gyroCalibration = [];
   
+  // ZUPT (Zero Velocity Update) - детектор покоя
+  int _stationaryCount = 0;
+  static const int STATIONARY_THRESHOLD = 100; // 1 секунда (100 сэмплов @ 100Гц)
+  static const double ACCEL_STATIONARY_THRESHOLD = 0.05; // м/с²
+  static const double GYRO_STATIONARY_THRESHOLD = 0.01;  // рад/с
+  
   /// Запускает сервис объединения датчиков
   Future<void> start() async {
     if (_isActive) {
@@ -143,11 +149,58 @@ class SensorFusionService {
       event.z - _deviceState.accelBias.z,
     );
     
-    _deviceState.acceleration = accel;
+    // Порог движения - игнорируем малые ускорения (дрейф)
+    const threshold = 0.1; // м/с²
+    final filteredAccel = Vector3(
+      accel.x.abs() > threshold ? accel.x : 0.0,
+      accel.y.abs() > threshold ? accel.y : 0.0,
+      accel.z.abs() > threshold ? accel.z : 0.0,
+    );
+    
+    _deviceState.acceleration = filteredAccel;
+    
+    // === ZUPT: Zero Velocity Update ===
+    // Детектируем покой по магнитуде ускорения и угловой скорости
+    final accelMag = filteredAccel.length;
+    final gyroMag = _deviceState.angularVelocity.length;
+    
+    if (accelMag < ACCEL_STATIONARY_THRESHOLD && gyroMag < GYRO_STATIONARY_THRESHOLD) {
+      _stationaryCount++;
+      
+      // Если неподвижны достаточно долго (1 секунда)
+      if (_stationaryCount >= STATIONARY_THRESHOLD) {
+        // Обнуляем скорость (ZUPT)
+        _deviceState.velocity = Vector3.zero();
+        
+        // Адаптивная калибровка bias (медленная коррекция)
+        const alpha = 0.01; // Коэффициент обучения
+        _deviceState.accelBias = _deviceState.accelBias + 
+          Vector3(event.x, event.y, event.z - 9.81) * alpha;
+        
+        // Ограничиваем счетчик
+        _stationaryCount = STATIONARY_THRESHOLD;
+        
+        // Логируем только при первом обнаружении покоя
+        if (_stationaryCount == STATIONARY_THRESHOLD) {
+          print('🛑 ZUPT: Устройство неподвижно, скорость обнулена');
+        }
+      }
+    } else {
+      // Устройство движется - сбрасываем счетчик
+      if (_stationaryCount >= STATIONARY_THRESHOLD) {
+        print('🚀 ZUPT: Устройство начало движение');
+      }
+      _stationaryCount = 0;
+    }
     
     // Интегрируем ускорение для получения скорости
     final dt = 0.01; // ~100 Гц
-    _deviceState.velocity = _deviceState.velocity + accel * dt;
+    _deviceState.velocity = _deviceState.velocity + filteredAccel * dt;
+    
+    // Затухание скорости (компенсация дрейфа) - только если не в покое
+    if (_stationaryCount < STATIONARY_THRESHOLD) {
+      _deviceState.velocity = _deviceState.velocity * 0.98;
+    }
     
     // Интегрируем скорость для получения позиции
     _deviceState.position = _deviceState.position + _deviceState.velocity * dt;
@@ -164,11 +217,19 @@ class SensorFusionService {
       event.z - _deviceState.gyroBias.z,
     );
     
-    _deviceState.angularVelocity = gyro;
+    // Порог вращения - игнорируем малые угловые скорости
+    const threshold = 0.01; // рад/с
+    final filteredGyro = Vector3(
+      gyro.x.abs() > threshold ? gyro.x : 0.0,
+      gyro.y.abs() > threshold ? gyro.y : 0.0,
+      gyro.z.abs() > threshold ? gyro.z : 0.0,
+    );
+    
+    _deviceState.angularVelocity = filteredGyro;
     
     // Интегрируем угловую скорость для получения ориентации
     final dt = 0.01; // ~100 Гц
-    _deviceState.orientation = _deviceState.orientation + gyro.z * dt; // Только yaw (поворот вокруг Z)
+    _deviceState.orientation = _deviceState.orientation + filteredGyro.z * dt; // Только yaw (поворот вокруг Z)
     
     // Нормализуем угол в диапазон [0, 2π]
     while (_deviceState.orientation > 2 * 3.14159) {

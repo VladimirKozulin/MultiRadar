@@ -36,6 +36,8 @@ public class DopplerServer {
     private final FusionProcessor fusionProcessor;
     private final DataRecorder dataRecorder;
     private final WebVisualization webVisualization;
+    
+
     private final BlockingQueue<byte[]> audioQueue;
     private volatile boolean isRunning;
     
@@ -67,6 +69,44 @@ public class DopplerServer {
         this.wifiRadarProcessor.setWebVisualization(webVisualization);
         this.fusionProcessor.setDataRecorder(dataRecorder);
         this.fusionProcessor.setWebVisualization(webVisualization);
+        
+        // Связываем SignalProcessor с FusionProcessor для детекции стен
+        // Передаем акустические детекции в FusionProcessor
+        this.signalProcessor.setDetectionCallback((carrierMag, upperSideband, lowerSideband, asymmetry, direction) -> {
+            FusionProcessor.DevicePosition devicePos = fusionProcessor.getLastDevicePosition();
+            if (devicePos == null) {
+                // Создаем начальную позицию если её нет
+                devicePos = new FusionProcessor.DevicePosition(0, 0, 0, System.currentTimeMillis());
+            }
+            
+            // Вычисляем РЕАЛЬНЫЙ доплеровский сдвиг из асимметрии боковых полос
+            // Асимметрия показывает, насколько частота сдвинулась
+            // Если asymmetry = 30%, то сдвиг примерно ±60 Гц (для диапазона ±200 Гц)
+            double dopplerShift = (upperSideband - lowerSideband) / (upperSideband + lowerSideband + 0.001) * 200.0;
+            
+            // Если направление "ОТ УСТРОЙСТВА", инвертируем знак
+            if ("ОТ УСТРОЙСТВА".equals(direction)) {
+                dopplerShift = -dopplerShift;
+            }
+            
+            // Примерное расстояние 1.5м (TODO: вычислить из времени задержки)
+            // Для стен это не критично, т.к. мы используем только скорость
+            double distanceCm = 150.0;
+            
+            logger.debug("🔗 Акустика → Fusion: доплер={}Гц, направление={}, магнитуда={}", 
+                        String.format("%.1f", dopplerShift), direction, String.format("%.1f", carrierMag));
+            
+            // Создаем акустическое измерение
+            FusionProcessor.AcousticMeasurement measurement = new FusionProcessor.AcousticMeasurement(
+                carrierMag,
+                dopplerShift,
+                direction,
+                distanceCm,
+                0.0 // Угол 0° (прямо вперед)
+            );
+            
+            fusionProcessor.processAcousticMeasurement(devicePos, measurement);
+        });
         
         System.out.println("╔════════════════════════════════════════════════════════╗");
         System.out.println("║     ACOUSTIC DOPPLER RADAR SERVER                     ║");

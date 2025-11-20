@@ -148,29 +148,43 @@ public class KalmanFilter {
             return; // Недостаточно данных для триангуляции
         }
         
-        // Упрощенная триангуляция (метод наименьших квадратов)
-        // Для каждого роутера: (x - x_router)^2 + (y - y_router)^2 = distance^2
+        // Вычисляем вес каждого измерения на основе качества сигнала
+        double totalWeight = 0.0;
+        double[] weights = new double[measurements.size()];
         
-        // Предполагаем, что роутеры находятся в известных позициях
-        // (в реальной системе нужно сначала определить позиции роутеров)
-        
-        // Для упрощения используем только первые 3 измерения
-        double[] distances = new double[3];
-        for (int i = 0; i < Math.min(3, measurements.size()); i++) {
-            distances[i] = measurements.get(i).distanceMm / 1000.0; // мм → м
+        for (int i = 0; i < measurements.size(); i++) {
+            FusionProcessor.WiFiMeasurement m = measurements.get(i);
+            
+            // Вес зависит от:
+            // 1. RSSI (сильный сигнал = надежнее)
+            // 2. Расстояние (близко = точнее)
+            double rssiWeight = Math.min(1.0, (m.rssi + 100) / 50.0); // -100..-50 dBm
+            double distanceWeight = 1.0 / (1.0 + m.distanceMm / 10000.0);
+            
+            weights[i] = rssiWeight * distanceWeight;
+            totalWeight += weights[i];
         }
         
-        // Вычисляем оценку позиции через триангуляцию
-        // (упрощенная версия - в реальности нужен полноценный алгоритм)
-        
-        // Kalman Gain: K = P * H^T * (H * P * H^T + R)^-1
-        // Update: x = x + K * (z - H * x)
-        // где z - измерение, H - матрица наблюдения, R - ковариация шума измерений
-        
-        // Упрощенная коррекция: просто уменьшаем неопределенность
-        for (int i = 0; i < 2; i++) { // Только x и y
-            P[i][i] *= 0.9; // Уменьшаем неопределенность на 10%
+        // Нормализуем веса
+        if (totalWeight > 0) {
+            for (int i = 0; i < weights.length; i++) {
+                weights[i] /= totalWeight;
+            }
         }
+        
+        // Используем взвешенное среднее для коррекции неопределенности
+        // Чем больше хороших измерений, тем меньше неопределенность
+        double avgWeight = totalWeight / measurements.size();
+        double correctionFactor = 1.0 - (avgWeight * 0.3); // Максимум 30% коррекции
+        
+        // Уменьшаем неопределенность позиции
+        P[0][0] *= correctionFactor; // x
+        P[1][1] *= correctionFactor; // y
+        
+        // Ограничиваем минимальную неопределенность (не можем быть абсолютно уверены)
+        double minUncertainty = 0.1; // 10 см
+        if (P[0][0] < minUncertainty) P[0][0] = minUncertainty;
+        if (P[1][1] < minUncertainty) P[1][1] = minUncertainty;
     }
     
     /**

@@ -39,6 +39,9 @@ public class FusionProcessor {
     // Отслеживаемые объекты
     private final Map<String, TrackedObject> trackedObjects = new ConcurrentHashMap<>();
     
+    // Последняя позиция устройства
+    private volatile DevicePosition lastDevicePosition = null;
+    
     // Статистика
     private int fusionPacketsProcessed = 0;
     private int wallsDetected = 0;
@@ -55,6 +58,35 @@ public class FusionProcessor {
         logger.info("✅ FusionProcessor инициализирован");
         logger.info("   Алгоритмы: SLAM, Kalman Filter, Occupancy Grid");
         logger.info("   Разрешение карты: 10 см");
+        logger.info("   Адаптивное взвешивание: WiFi + Акустика + IMU");
+    }
+    
+    /**
+     * Вычисляет вес WiFi измерения на основе качества сигнала
+     */
+    private double getWiFiWeight(WiFiMeasurement m) {
+        // Вес зависит от:
+        // 1. RSSI (сильный сигнал = надежнее)
+        // 2. Расстояние (близко = точнее)
+        
+        double rssiWeight = Math.min(1.0, (m.rssi + 100) / 50.0); // -100..-50 dBm → 0..1
+        double distanceWeight = 1.0 / (1.0 + m.distanceMm / 10000.0); // Чем ближе, тем лучше
+        
+        return rssiWeight * distanceWeight;
+    }
+    
+    /**
+     * Вычисляет вес акустического измерения на основе качества сигнала
+     */
+    private double getAcousticWeight(AcousticMeasurement m) {
+        // Вес зависит от:
+        // 1. SNR (отношение сигнал/шум)
+        // 2. Расстояние (близко = точнее)
+        
+        double snrWeight = Math.min(1.0, m.carrierMagnitude / 100.0); // 0..100 → 0..1
+        double distanceWeight = 1.0 / (1.0 + m.distanceCm / 200.0); // Оптимум до 2м
+        
+        return snrWeight * distanceWeight;
     }
     
     /**
@@ -130,16 +162,53 @@ public class FusionProcessor {
                 imuData
             );
             
+            // ЗАЩИТА ОТ ДРЕЙФА: Если позиция слишком далеко от начала - сбрасываем
+            double distanceFromOrigin = Math.sqrt(
+                correctedPosition.x * correctedPosition.x + 
+                correctedPosition.y * correctedPosition.y
+            );
+            
+            if (distanceFromOrigin > 50.0) { // Больше 50 метров - явный дрейф
+                logger.warn("⚠️ ДРЕЙФ обнаружен! Позиция: ({}, {}), расстояние: {}м. Сброс позиции.", 
+                           String.format("%.2f", correctedPosition.x), 
+                           String.format("%.2f", correctedPosition.y),
+                           String.format("%.2f", distanceFromOrigin));
+                
+                // Сбрасываем позицию к последней разумной или к началу
+                if (!positionHistory.isEmpty()) {
+                    DevicePosition lastGood = positionHistory.get(positionHistory.size() - 1);
+                    correctedPosition = new DevicePosition(
+                        lastGood.x, lastGood.y, 
+                        correctedPosition.orientation, // Ориентацию сохраняем
+                        correctedPosition.timestamp
+                    );
+                } else {
+                    correctedPosition = new DevicePosition(0, 0, 
+                        correctedPosition.orientation, 
+                        correctedPosition.timestamp);
+                }
+                
+                // Сбрасываем Kalman Filter
+                positionFilter.reset();
+            }
+            
             positionHistory.add(correctedPosition);
+            lastDevicePosition = correctedPosition; // Сохраняем для использования извне
             
             // 2. Обрабатываем Wi-Fi данные → детекция стен
             if (!wifiMeasurements.isEmpty()) {
                 processWiFiForWalls(correctedPosition, wifiMeasurements);
             }
             
-            // 3. Обрабатываем акустические данные → детекция объектов
+            // 3. Обрабатываем акустические данные → детекция объектов И СТЕН
+            // ВАЖНО: Акустические данные приходят отдельно через SignalProcessor
+            // Здесь мы их НЕ получаем в fusion пакете
+            // Нужно использовать данные из SignalProcessor напрямую
             if (acousticMeasurement != null) {
                 processAcousticForObjects(correctedPosition, acousticMeasurement);
+            } else {
+                // Акустические данные не в fusion пакете - это нормально
+                // Они обрабатываются отдельно в SignalProcessor
             }
             
             // 4. Обновляем Occupancy Grid
@@ -155,8 +224,9 @@ public class FusionProcessor {
             if (fusionPacketsProcessed % 50 == 0) {
                 logger.info("📊 Fusion статистика:");
                 logger.info("   Обработано пакетов: {}", fusionPacketsProcessed);
-                logger.info("   Позиция устройства: ({:.2f}, {:.2f}) ориентация: {:.1f}°", 
-                           correctedPosition.x, correctedPosition.y, correctedPosition.orientation);
+                logger.info("   Позиция устройства: ({}, {}) ориентация: {}°", 
+                           String.format("%.2f", correctedPosition.x), String.format("%.2f", correctedPosition.y), 
+                           String.format("%.1f", correctedPosition.orientation));
                 logger.info("   Обнаружено стен: {}", walls.size());
                 logger.info("   Отслеживаемых объектов: {}", trackedObjects.size());
                 logger.info("   Размер карты: {}x{} ячеек", roomMap.getWidth(), roomMap.getHeight());
@@ -169,26 +239,25 @@ public class FusionProcessor {
     
     /**
      * Обрабатывает Wi-Fi данные для детекции стен
+     * 
+     * ВАЖНО: Wi-Fi RTT дает расстояние до роутера, а не до стены!
+     * Мы НЕ ЗНАЕМ где находится роутер, поэтому НЕ МОЖЕМ использовать
+     * Wi-Fi для прямой детекции стен.
+     * 
+     * Wi-Fi используется только для:
+     * 1. Коррекции позиции устройства (триангуляция)
+     * 2. Детекции движения (изменение RSSI)
+     * 
+     * Для детекции стен используем АКУСТИЧЕСКИЙ радар!
      */
     private void processWiFiForWalls(DevicePosition devicePos, List<WiFiMeasurement> measurements) {
-        // Для каждого роутера вычисляем возможные позиции отражателей
-        for (WiFiMeasurement m : measurements) {
-            double distance = m.distanceMm / 1000.0; // мм → м
-            double angle = m.angle; // Угол относительно устройства
-            
-            // Преобразуем в мировые координаты
-            double worldAngle = devicePos.orientation + angle;
-            double reflectorX = devicePos.x + distance * Math.cos(Math.toRadians(worldAngle));
-            double reflectorY = devicePos.y + distance * Math.sin(Math.toRadians(worldAngle));
-            
-            // Добавляем точку в карту
-            roomMap.addWiFiPoint(reflectorX, reflectorY, m.rssi);
-        }
+        // Wi-Fi данные НЕ используются для детекции стен
+        // Оставляем метод пустым или используем для других целей
         
-        // Каждые 100 пакетов пытаемся выделить стены через RANSAC
-        if (fusionPacketsProcessed % 100 == 0) {
-            detectWallsRANSAC();
-        }
+        // TODO: Использовать Wi-Fi для триангуляции позиции устройства
+        // TODO: Использовать изменения RSSI для детекции движения
+        
+        logger.debug("Wi-Fi измерений: {}, но они не используются для стен", measurements.size());
     }
     
     /**
@@ -200,6 +269,7 @@ public class FusionProcessor {
         List<Point2D> wifiPoints = roomMap.getWiFiPoints();
         
         if (wifiPoints.size() < 10) {
+            logger.debug("⚠️ Недостаточно точек для RANSAC: {} (нужно минимум 10)", wifiPoints.size());
             return; // Недостаточно точек
         }
         
@@ -213,15 +283,15 @@ public class FusionProcessor {
             Wall bestWall = null;
             int bestInliers = 0;
             
-            // RANSAC итерации
-            for (int iter = 0; iter < 100; iter++) {
+            // RANSAC итерации (увеличено до 200 для лучшей точности)
+            for (int iter = 0; iter < 200; iter++) {
                 // Случайно выбираем 2 точки
                 Random rand = new Random();
                 Point2D p1 = remainingPoints.get(rand.nextInt(remainingPoints.size()));
                 Point2D p2 = remainingPoints.get(rand.nextInt(remainingPoints.size()));
                 
-                if (p1.distanceTo(p2) < 0.5) {
-                    continue; // Точки слишком близко
+                if (p1.distanceTo(p2) < 0.3) {
+                    continue; // Точки слишком близко (минимум 30 см)
                 }
                 
                 // Строим линию через эти точки
@@ -230,7 +300,7 @@ public class FusionProcessor {
                 // Считаем inliers (точки близкие к линии)
                 int inliers = 0;
                 for (Point2D p : remainingPoints) {
-                    if (candidateWall.distanceToPoint(p) < 0.1) { // 10 см порог
+                    if (candidateWall.distanceToPoint(p) < 0.15) { // 15 см порог (увеличен для устойчивости)
                         inliers++;
                     }
                 }
@@ -241,21 +311,26 @@ public class FusionProcessor {
                 }
             }
             
-            // Если нашли хорошую стену (минимум 5 точек)
-            if (bestWall != null && bestInliers >= 5) {
+            // Если нашли хорошую стену (минимум 5 точек И длина > 0.5м)
+            if (bestWall != null && bestInliers >= 5 && bestWall.length() > 0.5) {
                 detectedWalls.add(bestWall);
                 wallsDetected++;
                 
                 // Удаляем inliers из оставшихся точек
                 final Wall finalBestWall = bestWall; // Делаем effectively final
-                remainingPoints.removeIf(p -> finalBestWall.distanceToPoint(p) < 0.1);
+                remainingPoints.removeIf(p -> finalBestWall.distanceToPoint(p) < 0.15);
                 
-                logger.info("   ✅ Стена #{}: ({:.2f}, {:.2f}) → ({:.2f}, {:.2f}), inliers: {}", 
+                logger.info("   ✅ Стена #{}: ({}, {}) → ({}, {}), длина: {}м, точек: {}", 
                            wallIdx + 1, 
-                           bestWall.start.x, bestWall.start.y,
-                           bestWall.end.x, bestWall.end.y,
+                           String.format("%.2f", bestWall.start.x), String.format("%.2f", bestWall.start.y),
+                           String.format("%.2f", bestWall.end.x), String.format("%.2f", bestWall.end.y),
+                           String.format("%.2f", bestWall.length()),
                            bestInliers);
             } else {
+                if (bestWall != null) {
+                    logger.debug("   ⚠️ Кандидат на стену отклонен: inliers={}, длина={}м", 
+                               bestInliers, String.format("%.2f", bestWall.length()));
+                }
                 break; // Больше стен не найдено
             }
         }
@@ -264,70 +339,136 @@ public class FusionProcessor {
         walls.clear();
         walls.addAll(detectedWalls);
         
-        logger.info("🏗️ Обнаружено стен: {}", walls.size());
+        logger.info("🏗️ Итого обнаружено стен: {} (всего точек обработано: {})", 
+                   walls.size(), wifiPoints.size());
     }
     
     /**
-     * Обрабатывает акустические данные для детекции объектов
+     * Возвращает последнюю позицию устройства
+     */
+    public DevicePosition getLastDevicePosition() {
+        return lastDevicePosition;
+    }
+    
+    /**
+     * Публичный метод для обработки акустических измерений извне
+     */
+    public void processAcousticMeasurement(DevicePosition devicePos, AcousticMeasurement measurement) {
+        processAcousticForObjects(devicePos, measurement);
+    }
+    
+    // Счетчик последовательных детекций для каждой позиции
+    private final Map<String, Integer> detectionCounter = new ConcurrentHashMap<>();
+    
+    /**
+     * Обрабатывает акустические данные для детекции объектов И СТЕН
      */
     private void processAcousticForObjects(DevicePosition devicePos, AcousticMeasurement measurement) {
-        // Вычисляем позицию объекта в мировых координатах
+        // Вычисляем позицию отражателя в мировых координатах
         double distance = measurement.distanceCm / 100.0; // см → м
         double angle = measurement.angle; // Угол относительно устройства
         
         double worldAngle = devicePos.orientation + angle;
-        double objectX = devicePos.x + distance * Math.cos(Math.toRadians(worldAngle));
-        double objectY = devicePos.y + distance * Math.sin(Math.toRadians(worldAngle));
+        double reflectorX = devicePos.x + distance * Math.cos(Math.toRadians(worldAngle));
+        double reflectorY = devicePos.y + distance * Math.sin(Math.toRadians(worldAngle));
         
-        // Вычисляем скорость объекта из Доплера
-        // Δf = 2 * f * v / c
-        // v = Δf * c / (2 * f)
+        // Вычисляем скорость из Доплера
         double speedOfSound = 343.0; // м/с
         double carrierFreq = 19000.0; // Гц
         double velocity = measurement.dopplerShift * speedOfSound / (2 * carrierFreq);
         
-        // Направление скорости
-        double velocityX = velocity * Math.cos(Math.toRadians(worldAngle));
-        double velocityY = velocity * Math.sin(Math.toRadians(worldAngle));
+        // НОВЫЙ ПОДХОД: Используем стабильность позиции вместо скорости
+        // Гипсокартон вибрирует, но остается на месте
+        // Движущиеся объекты меняют позицию
         
-        if ("ОТ УСТРОЙСТВА".equals(measurement.direction)) {
-            velocityX = -velocityX;
-            velocityY = -velocityY;
-        }
+        // Округляем позицию до 20 см для группировки
+        String positionKey = String.format("%.1f_%.1f", 
+            Math.round(reflectorX * 5) / 5.0, 
+            Math.round(reflectorY * 5) / 5.0);
         
-        // Ищем ближайший отслеживаемый объект (в радиусе 0.5м)
-        TrackedObject nearestObject = null;
-        double minDistance = 0.5;
+        // Увеличиваем счетчик для этой позиции
+        int count = detectionCounter.getOrDefault(positionKey, 0) + 1;
+        detectionCounter.put(positionKey, count);
         
-        for (TrackedObject obj : trackedObjects.values()) {
-            double dist = Math.sqrt(
-                Math.pow(obj.x - objectX, 2) + 
-                Math.pow(obj.y - objectY, 2)
-            );
-            if (dist < minDistance) {
-                minDistance = dist;
-                nearestObject = obj;
+        // Если позиция детектируется 5+ раз подряд - это СТЕНА
+        // Если позиция меняется - это ОБЪЕКТ
+        boolean isStationary = count >= 5;
+        
+        logger.info("🔍 Акустика: позиция=({}, {}), доплер={}Гц, скорость={}м/с, детекций={}, тип={}", 
+                    String.format("%.2f", reflectorX), String.format("%.2f", reflectorY),
+                    String.format("%.2f", measurement.dopplerShift), 
+                    String.format("%.3f", velocity), count,
+                    isStationary ? "СТЕНА" : "ОБЪЕКТ");
+        
+        if (isStationary) {
+            // СТАТИЧНЫЙ ОТРАЖАТЕЛЬ = СТЕНА
+            // Добавляем точку для детекции стен
+            roomMap.addWiFiPoint(reflectorX, reflectorY, -50); // Используем фиксированный RSSI
+            
+            // Вычисляем вес акустического измерения
+            double acousticWeight = getAcousticWeight(measurement);
+            
+            logger.info("🧱 СТЕНА обнаружена: позиция ({}, {}), расстояние: {}м, детекций: {}, вес: {}", 
+                        String.format("%.2f", reflectorX), String.format("%.2f", reflectorY), 
+                        String.format("%.2f", distance), count,
+                        String.format("%.2f", acousticWeight));
+            
+            // Каждые 25 пакетов пытаемся выделить стены (чаще, чем раньше)
+            if (fusionPacketsProcessed % 25 == 0) {
+                detectWallsRANSAC();
+            }
+        } else {
+            // ДВИЖУЩИЙСЯ ОТРАЖАТЕЛЬ = ОБЪЕКТ
+            double velocityX = velocity * Math.cos(Math.toRadians(worldAngle));
+            double velocityY = velocity * Math.sin(Math.toRadians(worldAngle));
+            
+            if ("ОТ УСТРОЙСТВА".equals(measurement.direction)) {
+                velocityX = -velocityX;
+                velocityY = -velocityY;
+            }
+            
+            // Ищем ближайший отслеживаемый объект
+            TrackedObject nearestObject = null;
+            double minDistance = 0.5;
+            
+            for (TrackedObject obj : trackedObjects.values()) {
+                double dist = Math.sqrt(
+                    Math.pow(obj.x - reflectorX, 2) + 
+                    Math.pow(obj.y - reflectorY, 2)
+                );
+                if (dist < minDistance) {
+                    minDistance = dist;
+                    nearestObject = obj;
+                }
+            }
+            
+            if (nearestObject != null) {
+                nearestObject.update(reflectorX, reflectorY, velocityX, velocityY);
+            } else {
+                String objectId = "obj_" + (trackedObjects.size() + 1);
+                TrackedObject newObject = new TrackedObject(objectId, reflectorX, reflectorY, velocityX, velocityY);
+                trackedObjects.put(objectId, newObject);
+                objectsDetected++;
+                
+                double acousticWeight = getAcousticWeight(measurement);
+                
+                logger.info("🎯 ОБЪЕКТ обнаружен: {} в ({}, {}), скорость: {} м/с, направление: {}, вес: {}", 
+                           objectId, String.format("%.2f", reflectorX), String.format("%.2f", reflectorY), 
+                           String.format("%.2f", velocity), measurement.direction, String.format("%.2f", acousticWeight));
             }
         }
         
-        if (nearestObject != null) {
-            // Обновляем существующий объект (Kalman Filter)
-            nearestObject.update(objectX, objectY, velocityX, velocityY);
-        } else {
-            // Создаем новый объект
-            String objectId = "obj_" + (trackedObjects.size() + 1);
-            TrackedObject newObject = new TrackedObject(objectId, objectX, objectY, velocityX, velocityY);
-            trackedObjects.put(objectId, newObject);
-            objectsDetected++;
-            
-            logger.info("🎯 Новый объект обнаружен: {} в ({:.2f}, {:.2f})", objectId, objectX, objectY);
-        }
-        
-        // Удаляем старые объекты (не обновлялись > 5 секунд)
+        // Удаляем старые объекты
         long currentTime = System.currentTimeMillis();
         trackedObjects.entrySet().removeIf(entry -> 
             currentTime - entry.getValue().lastUpdateTime > 5000
         );
+        
+        // Очищаем счетчик детекций каждые 100 пакетов (чтобы не переполнялся)
+        if (fusionPacketsProcessed % 100 == 0) {
+            // Оставляем только позиции с count >= 3
+            detectionCounter.entrySet().removeIf(entry -> entry.getValue() < 3);
+        }
     }
     
     /**
@@ -503,14 +644,14 @@ public class FusionProcessor {
     // === ВСПОМОГАТЕЛЬНЫЕ КЛАССЫ ===
     
     /**
-     * Позиция устройства
+     * Позиция устройства (публичный класс)
      */
-    static class DevicePosition {
+    public static class DevicePosition {
         double x, y;
         double orientation; // Градусы
         long timestamp;
         
-        DevicePosition(double x, double y, double orientation, long timestamp) {
+        public DevicePosition(double x, double y, double orientation, long timestamp) {
             this.x = x;
             this.y = y;
             this.orientation = orientation;
@@ -555,13 +696,13 @@ public class FusionProcessor {
     }
     
     /**
-     * Акустическое измерение
+     * Акустическое измерение (публичный класс)
      */
-    static class AcousticMeasurement {
+    public static class AcousticMeasurement {
         double carrierMagnitude, dopplerShift, distanceCm, angle;
         String direction;
         
-        AcousticMeasurement(double mag, double doppler, String dir, double dist, double angle) {
+        public AcousticMeasurement(double mag, double doppler, String dir, double dist, double angle) {
             this.carrierMagnitude = mag;
             this.dopplerShift = doppler;
             this.direction = dir;

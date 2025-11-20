@@ -60,6 +60,9 @@ public class SignalProcessor {
     private DataRecorder dataRecorder;
     private WebVisualization webVisualization;
     
+    // Callback для передачи детекций в FusionProcessor
+    private DetectionCallback detectionCallback;
+    
     /**
      * Конструктор процессора сигналов.
      * Инициализирует FFT и оконную функцию.
@@ -222,8 +225,12 @@ public class SignalProcessor {
                 }
                 
                 // Логируем в консоль и файл
-                logger.info("{} ДВИЖЕНИЕ: {} | Несущая: {:.1f} | Верхняя: {:.1f} | Нижняя: {:.1f} | Асимметрия: {:.1f}%",
-                           emoji, direction, carrierMagnitude, upperSidebandEnergy, lowerSidebandEnergy, ratio * 100);
+                logger.info("{} ДВИЖЕНИЕ: {} | Несущая: {} | Верхняя: {} | Нижняя: {} | Асимметрия: {}%",
+                           emoji, direction, 
+                           String.format("%.1f", carrierMagnitude), 
+                           String.format("%.1f", upperSidebandEnergy), 
+                           String.format("%.1f", lowerSidebandEnergy), 
+                           String.format("%.1f", ratio * 100));
                 
                 // Логируем детекцию в отдельный файл через DataRecorder
                 if (dataRecorder != null && dataRecorder.isRecording()) {
@@ -239,6 +246,15 @@ public class SignalProcessor {
                 if (webVisualization != null) {
                     webVisualization.sendDetection(direction, carrierMagnitude, 
                                                    upperSidebandEnergy, lowerSidebandEnergy, ratio * 100);
+                }
+                
+                // Отправляем детекцию в FusionProcessor через callback
+                if (detectionCallback != null) {
+                    detectionCallback.onDetection(carrierMagnitude, upperSidebandEnergy, 
+                                                 lowerSidebandEnergy, ratio * 100, direction);
+                    logger.debug("✅ Акустическая детекция отправлена в FusionProcessor");
+                } else {
+                    logger.warn("⚠️ DetectionCallback не установлен! Детекция не передана в FusionProcessor");
                 }
             }
         }
@@ -284,6 +300,21 @@ public class SignalProcessor {
      */
     public void setWebVisualization(WebVisualization webVisualization) {
         this.webVisualization = webVisualization;
+    }
+    
+    /**
+     * Устанавливает callback для передачи детекций
+     */
+    public void setDetectionCallback(DetectionCallback callback) {
+        this.detectionCallback = callback;
+    }
+    
+    /**
+     * Интерфейс для callback детекций
+     */
+    @FunctionalInterface
+    public interface DetectionCallback {
+        void onDetection(double carrierMag, double upperSideband, double lowerSideband, double asymmetry, String direction);
     }
     
     /**

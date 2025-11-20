@@ -2,6 +2,41 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter/services.dart';
 
+/// Фильтр для WiFi RTT измерений (Median Filter)
+class WiFiRTTFilter {
+  final Map<String, List<int>> _history = {};
+  static const int WINDOW_SIZE = 5;
+  
+  /// Фильтрует расстояние с помощью медианного фильтра
+  int filterDistance(String mac, int rawDistance, int stdDev) {
+    // Отбрасываем выбросы (stdDev > 500мм = ненадежно)
+    if (stdDev > 500) {
+      return _history[mac]?.isNotEmpty == true ? _history[mac]!.last : rawDistance;
+    }
+    
+    // Добавляем в историю
+    _history.putIfAbsent(mac, () => []);
+    _history[mac]!.add(rawDistance);
+    if (_history[mac]!.length > WINDOW_SIZE) {
+      _history[mac]!.removeAt(0);
+    }
+    
+    // Медианный фильтр (устойчив к выбросам)
+    List<int> sorted = List.from(_history[mac]!)..sort();
+    return sorted[sorted.length ~/ 2];
+  }
+  
+  /// Очищает историю для конкретного MAC
+  void clearMac(String mac) {
+    _history.remove(mac);
+  }
+  
+  /// Очищает всю историю
+  void clearAll() {
+    _history.clear();
+  }
+}
+
 /// Сервис Wi-Fi радара для детекции движения через радиоволны.
 /// 
 /// Использует Wi-Fi RTT (Round-Trip Time) для измерения расстояния
@@ -25,6 +60,9 @@ class WiFiRadarService {
   // История измерений для анализа движения
   final List<WiFiMeasurement> _measurementHistory = [];
   static const int maxHistorySize = 100;
+  
+  // Median Filter для фильтрации выбросов RTT
+  final WiFiRTTFilter _rttFilter = WiFiRTTFilter();
   
   /// Проверяет доступность Wi-Fi RTT на устройстве
   Future<bool> isAvailable() async {
@@ -107,11 +145,23 @@ class WiFiRadarService {
       List<WiFiMeasurement> currentMeasurements = [];
       
       for (var m in measurements) {
+        // Применяем Median Filter для фильтрации выбросов
+        int rawDistance = m['distanceMm'] ?? 0;
+        int stdDev = m['distanceStdDevMm'] ?? 0;
+        String mac = m['macAddress'] ?? '';
+        
+        int filteredDistance = _rttFilter.filterDistance(mac, rawDistance, stdDev);
+        
+        // Логируем фильтрацию (только если есть значительное отличие)
+        if ((rawDistance - filteredDistance).abs() > 200) {
+          print('🔧 WiFi RTT фильтр: $mac: $rawDistance мм → $filteredDistance мм (выброс отфильтрован)');
+        }
+        
         final measurement = WiFiMeasurement(
-          macAddress: m['macAddress'] ?? '',
+          macAddress: mac,
           ssid: m['ssid'] ?? 'Unknown',
-          distanceMm: m['distanceMm'] ?? 0,
-          distanceStdDevMm: m['distanceStdDevMm'] ?? 0,
+          distanceMm: filteredDistance, // ← Используем отфильтрованное значение
+          distanceStdDevMm: stdDev,
           rssi: m['rssi'] ?? -100,
           frequency: m['frequency'] ?? 2400,
           timestamp: timestamp,
@@ -232,12 +282,14 @@ class WiFiRadarService {
   /// Очищает историю измерений
   void clearHistory() {
     _measurementHistory.clear();
+    _rttFilter.clearAll();
   }
   
   /// Освобождает ресурсы
   void dispose() {
     stopScanning();
     _measurementHistory.clear();
+    _rttFilter.clearAll();
   }
 }
 
