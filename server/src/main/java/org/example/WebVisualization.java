@@ -445,11 +445,23 @@ public class WebVisualization {
             <div class="chart-container" style="grid-column: 1 / -1;">
                 <div class="chart-title">🗺️ Карта помещения (вид сверху)</div>
                 <canvas id="mapCanvas" width="800" height="600" style="border: 2px solid #333; background: white; cursor: move;"></canvas>
-                <div style="margin-top: 10px; display: flex; gap: 20px; justify-content: center;">
-                    <span>🔵 Стены</span>
-                    <span>🔴 Объекты</span>
-                    <span>🟢 Устройство</span>
-                    <span style="color: gray;">━━ Траектория</span>
+                <div style="margin-top: 10px; display: flex; gap: 20px; justify-content: space-between; align-items: center;">
+                    <div style="display: flex; gap: 20px;">
+                        <span>🔵 Стены</span>
+                        <span>🔴 Объекты</span>
+                        <span>🟢 Устройство</span>
+                        <span style="color: gray;">━━ Траектория</span>
+                    </div>
+                    <div style="display: flex; gap: 10px;">
+                        <button onclick="resetMapView()" style="padding: 5px 15px; cursor: pointer;">🎯 Центрировать</button>
+                        <button onclick="zoomIn()" style="padding: 5px 15px; cursor: pointer;">🔍 +</button>
+                        <button onclick="zoomOut()" style="padding: 5px 15px; cursor: pointer;">🔍 -</button>
+                        <button onclick="clearTrajectory()" style="padding: 5px 15px; cursor: pointer;">🗑️ Очистить</button>
+                        <span id="mapScale" style="padding: 5px 10px; background: #f0f0f0; border-radius: 4px;">Масштаб: 10x</span>
+                    </div>
+                </div>
+                <div style="margin-top: 5px; text-align: center; color: #666; font-size: 12px;">
+                    💡 Используйте колесико мыши для масштабирования, перетаскивайте карту мышью
                 </div>
             </div>
         </div>
@@ -798,16 +810,86 @@ public class WebVisualization {
         // Карта
         const mapCanvas = document.getElementById('mapCanvas');
         const mapCtx = mapCanvas.getContext('2d');
-        const scale = 50; // пикселей на метр
-        const centerX = mapCanvas.width / 2;
-        const centerY = mapCanvas.height / 2;
+        let mapScale = 10; // пикселей на метр (начинаем с меньшего масштаба)
+        let mapOffsetX = 0; // Смещение карты
+        let mapOffsetY = 0;
         let trajectory = [];
+        let autoCenter = true; // Автоматическое центрирование
+        
+        // Управление мышью
+        let isDragging = false;
+        let lastMouseX = 0;
+        let lastMouseY = 0;
+        
+        mapCanvas.addEventListener('mousedown', (e) => {
+            isDragging = true;
+            lastMouseX = e.clientX;
+            lastMouseY = e.clientY;
+            autoCenter = false; // Отключаем автоцентрирование при ручном управлении
+        });
+        
+        mapCanvas.addEventListener('mousemove', (e) => {
+            if (isDragging) {
+                const dx = e.clientX - lastMouseX;
+                const dy = e.clientY - lastMouseY;
+                mapOffsetX += dx;
+                mapOffsetY += dy;
+                lastMouseX = e.clientX;
+                lastMouseY = e.clientY;
+            }
+        });
+        
+        mapCanvas.addEventListener('mouseup', () => {
+            isDragging = false;
+        });
+        
+        mapCanvas.addEventListener('wheel', (e) => {
+            e.preventDefault();
+            const delta = e.deltaY > 0 ? 0.9 : 1.1;
+            mapScale *= delta;
+            mapScale = Math.max(1, Math.min(100, mapScale)); // Ограничиваем 1-100
+            updateScaleDisplay();
+        });
+        
+        function resetMapView() {
+            autoCenter = true;
+            mapScale = 10;
+            mapOffsetX = 0;
+            mapOffsetY = 0;
+            updateScaleDisplay();
+        }
+        
+        function zoomIn() {
+            mapScale *= 1.2;
+            mapScale = Math.min(100, mapScale);
+            updateScaleDisplay();
+        }
+        
+        function zoomOut() {
+            mapScale *= 0.8;
+            mapScale = Math.max(1, mapScale);
+            updateScaleDisplay();
+        }
+        
+        function clearTrajectory() {
+            trajectory = [];
+        }
+        
+        function updateScaleDisplay() {
+            document.getElementById('mapScale').textContent = 'Масштаб: ' + mapScale.toFixed(1) + 'x';
+        }
         
         function updateMap(data) {
             console.log('📍 Обновление карты:', data);
             console.log('   Позиция устройства:', data.device_position);
             console.log('   Стен:', data.walls ? data.walls.length : 0);
             console.log('   Объектов:', data.objects ? data.objects.length : 0);
+            
+            // Автоматическое центрирование на устройстве
+            if (autoCenter && data.device_position) {
+                mapOffsetX = -data.device_position.x * mapScale;
+                mapOffsetY = data.device_position.y * mapScale;
+            }
             
             // Очищаем canvas
             mapCtx.clearRect(0, 0, mapCanvas.width, mapCanvas.height);
@@ -894,35 +976,47 @@ public class WebVisualization {
         }
         
         function drawGrid() {
+            const centerX = mapCanvas.width / 2;
+            const centerY = mapCanvas.height / 2;
+            
             mapCtx.strokeStyle = 'rgba(200, 200, 200, 0.3)';
             mapCtx.lineWidth = 1;
             
+            // Вычисляем диапазон видимых метров
+            const visibleRange = Math.ceil(Math.max(mapCanvas.width, mapCanvas.height) / mapScale / 2) + 5;
+            
             // Вертикальные линии (каждый метр)
-            for (let x = -10; x <= 10; x++) {
-                const screenX = centerX + x * scale;
-                mapCtx.beginPath();
-                mapCtx.moveTo(screenX, 0);
-                mapCtx.lineTo(screenX, mapCanvas.height);
-                mapCtx.stroke();
+            for (let x = -visibleRange; x <= visibleRange; x++) {
+                const screenX = centerX + mapOffsetX + x * mapScale;
+                if (screenX >= 0 && screenX <= mapCanvas.width) {
+                    mapCtx.beginPath();
+                    mapCtx.moveTo(screenX, 0);
+                    mapCtx.lineTo(screenX, mapCanvas.height);
+                    mapCtx.stroke();
+                }
             }
             
             // Горизонтальные линии
-            for (let y = -10; y <= 10; y++) {
-                const screenY = centerY + y * scale;
-                mapCtx.beginPath();
-                mapCtx.moveTo(0, screenY);
-                mapCtx.lineTo(mapCanvas.width, screenY);
-                mapCtx.stroke();
+            for (let y = -visibleRange; y <= visibleRange; y++) {
+                const screenY = centerY + mapOffsetY - y * mapScale;
+                if (screenY >= 0 && screenY <= mapCanvas.height) {
+                    mapCtx.beginPath();
+                    mapCtx.moveTo(0, screenY);
+                    mapCtx.lineTo(mapCanvas.width, screenY);
+                    mapCtx.stroke();
+                }
             }
             
             // Оси (жирные)
             mapCtx.strokeStyle = 'rgba(100, 100, 100, 0.5)';
             mapCtx.lineWidth = 2;
+            const axisX = centerX + mapOffsetX;
+            const axisY = centerY + mapOffsetY;
             mapCtx.beginPath();
-            mapCtx.moveTo(centerX, 0);
-            mapCtx.lineTo(centerX, mapCanvas.height);
-            mapCtx.moveTo(0, centerY);
-            mapCtx.lineTo(mapCanvas.width, centerY);
+            mapCtx.moveTo(axisX, 0);
+            mapCtx.lineTo(axisX, mapCanvas.height);
+            mapCtx.moveTo(0, axisY);
+            mapCtx.lineTo(mapCanvas.width, axisY);
             mapCtx.stroke();
         }
         
@@ -947,9 +1041,11 @@ public class WebVisualization {
         }
         
         function worldToScreen(point) {
+            const centerX = mapCanvas.width / 2;
+            const centerY = mapCanvas.height / 2;
             return {
-                x: centerX + point.x * scale,
-                y: centerY - point.y * scale // Y инвертирован
+                x: centerX + mapOffsetX + point.x * mapScale,
+                y: centerY + mapOffsetY - point.y * mapScale // Y инвертирован
             };
         }
     </script>

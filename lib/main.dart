@@ -372,7 +372,7 @@ class _RadarScreenState extends State<RadarScreen> {
             
             const SizedBox(height: 24),
             
-            // Кнопка управления
+            // Кнопки управления
             ElevatedButton(
               onPressed: _isRadarActive ? _stopRadar : _startRadar,
               style: ElevatedButton.styleFrom(
@@ -390,6 +390,27 @@ class _RadarScreenState extends State<RadarScreen> {
                 ),
               ),
             ),
+            
+            const SizedBox(height: 8),
+            
+            // Кнопка сброса позиции
+            if (_isRadarActive)
+              ElevatedButton.icon(
+                onPressed: () {
+                  _fusionService.resetPosition();
+                  setState(() {
+                    _statusMessage = '🔄 Позиция сброшена. Новая точка отсчета.';
+                  });
+                },
+                icon: const Icon(Icons.my_location),
+                label: const Text('СБРОСИТЬ ПОЗИЦИЮ'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.orange,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                  minimumSize: const Size(double.infinity, 45),
+                ),
+              ),
               
               const SizedBox(height: 16),
             ],
