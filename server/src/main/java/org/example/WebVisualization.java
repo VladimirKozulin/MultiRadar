@@ -221,6 +221,39 @@ public class WebVisualization {
     }
     
     /**
+     * Отправляет данные Wi-Fi измерений (для графика RSSI).
+     * 
+     * @param measurements список измерений
+     */
+    public void sendWiFiMeasurements(java.util.List<org.example.WiFiRadarProcessor.WiFiMeasurement> measurements) {
+        if (clients.isEmpty()) return;
+        
+        java.util.List<Map<String, Object>> measurementsList = new java.util.ArrayList<>();
+        for (var m : measurements) {
+            Map<String, Object> measurement = new HashMap<>();
+            measurement.put("ssid", m.ssid);
+            measurement.put("mac", m.macAddress);
+            measurement.put("rssi", m.rssi);
+            measurement.put("distance", m.distanceMm / 1000.0);
+            measurementsList.add(measurement);
+        }
+        
+        Map<String, Object> data = new HashMap<>();
+        data.put("type", "wifi_measurements");
+        data.put("measurements", measurementsList);
+        data.put("timestamp", System.currentTimeMillis());
+        
+        String json = gson.toJson(data);
+        clients.forEach(ctx -> {
+            try {
+                ctx.send(json);
+            } catch (Exception e) {
+                logger.error("Ошибка отправки Wi-Fi измерений клиенту: {}", e.getMessage());
+            }
+        });
+    }
+    
+    /**
      * Возвращает HTML страницу с визуализацией.
      */
     private String getHtmlPage() {
@@ -333,32 +366,43 @@ public class WebVisualization {
     <div class="connection-status disconnected" id="connectionStatus">⚫ Отключено</div>
     
     <div class="container">
-        <h1>🎯 Acoustic Doppler Radar</h1>
-        <p class="subtitle">Real-time визуализация ультразвукового радара</p>
+        <h1>🎯 Acoustic Doppler Radar + Wi-Fi</h1>
+        <p class="subtitle">Мультимодальная система детекции движения</p>
         
         <div class="status">
             <div class="status-item">
-                <div class="status-label">Несущая частота</div>
-                <div class="status-value" id="carrierMag">0.0</div>
+                <div class="status-label">🔊 Акустика</div>
+                <div class="status-value" id="acousticCount">0</div>
             </div>
             <div class="status-item">
-                <div class="status-label">SNR (дБ)</div>
-                <div class="status-value" id="snr">0.0</div>
+                <div class="status-label">📡 Wi-Fi</div>
+                <div class="status-value" id="wifiCount">0</div>
             </div>
             <div class="status-item">
-                <div class="status-label">Детекций</div>
+                <div class="status-label">Всего детекций</div>
                 <div class="status-value" id="detectionCount">0</div>
             </div>
         </div>
         
         <div class="charts">
             <div class="chart-container">
-                <div class="chart-title">📊 Спектр (18-20 кГц)</div>
+                <div class="chart-title">📊 Акустический спектр (18-20 кГц)</div>
                 <canvas id="spectrumChart"></canvas>
             </div>
             <div class="chart-container">
-                <div class="chart-title">📈 История детекций</div>
+                <div class="chart-title">📡 Wi-Fi сигналы (RSSI)</div>
+                <canvas id="wifiChart"></canvas>
+            </div>
+        </div>
+        
+        <div class="charts">
+            <div class="chart-container">
+                <div class="chart-title">📈 История акустических детекций</div>
                 <canvas id="detectionChart"></canvas>
+            </div>
+            <div class="chart-container">
+                <div class="chart-title">📊 История Wi-Fi детекций</div>
+                <canvas id="wifiDetectionChart"></canvas>
             </div>
         </div>
         
@@ -371,8 +415,13 @@ public class WebVisualization {
     <script>
         // WebSocket подключение
         const ws = new WebSocket('ws://' + window.location.host + '/ws');
+        let acousticCount = 0;
+        let wifiCount = 0;
         let detectionCount = 0;
         let pingInterval = null;
+        
+        // Данные Wi-Fi точек доступа
+        const wifiData = new Map(); // MAC -> {ssid, rssi, distance}
         
         // График спектра
         const spectrumCtx = document.getElementById('spectrumChart').getContext('2d');
@@ -401,7 +450,7 @@ public class WebVisualization {
             }
         });
         
-        // График детекций
+        // График акустических детекций
         const detectionCtx = document.getElementById('detectionChart').getContext('2d');
         const detectionChart = new Chart(detectionCtx, {
             type: 'bar',
@@ -422,6 +471,54 @@ public class WebVisualization {
                 maintainAspectRatio: false,
                 scales: {
                     y: { beginAtZero: true, title: { display: true, text: 'Асимметрия (%)' } },
+                    x: { title: { display: true, text: 'Время' } }
+                }
+            }
+        });
+        
+        // График Wi-Fi сигналов (RSSI)
+        const wifiCtx = document.getElementById('wifiChart').getContext('2d');
+        const wifiChart = new Chart(wifiCtx, {
+            type: 'line',
+            data: {
+                labels: [],
+                datasets: []
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                scales: {
+                    y: { 
+                        title: { display: true, text: 'RSSI (dBm)' },
+                        reverse: true  // Меньше = лучше для RSSI
+                    },
+                    x: { title: { display: true, text: 'Время' } }
+                },
+                animation: { duration: 200 }
+            }
+        });
+        
+        // График Wi-Fi детекций
+        const wifiDetectionCtx = document.getElementById('wifiDetectionChart').getContext('2d');
+        const wifiDetectionChart = new Chart(wifiDetectionCtx, {
+            type: 'bar',
+            data: {
+                labels: [],
+                datasets: [{
+                    label: 'Приближается',
+                    data: [],
+                    backgroundColor: 'rgba(33, 150, 243, 0.7)'
+                }, {
+                    label: 'Удаляется',
+                    data: [],
+                    backgroundColor: 'rgba(255, 152, 0, 0.7)'
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                scales: {
+                    y: { beginAtZero: true, title: { display: true, text: 'Интенсивность (%)' } },
                     x: { title: { display: true, text: 'Время' } }
                 }
             }
@@ -457,6 +554,10 @@ public class WebVisualization {
                 updateSpectrum(data);
             } else if (data.type === 'detection') {
                 updateDetection(data);
+            } else if (data.type === 'wifi_detection') {
+                updateWiFiDetection(data);
+            } else if (data.type === 'wifi_measurements') {
+                updateWiFiMeasurements(data);
             } else if (data.type === 'diagnostics') {
                 updateDiagnostics(data);
             }
@@ -470,7 +571,9 @@ public class WebVisualization {
         }
         
         function updateDetection(data) {
+            acousticCount++;
             detectionCount++;
+            document.getElementById('acousticCount').textContent = acousticCount;
             document.getElementById('detectionCount').textContent = detectionCount;
             
             // Добавляем в список
@@ -508,6 +611,127 @@ public class WebVisualization {
             }
             
             detectionChart.update();
+        }
+        
+        function updateWiFiDetection(data) {
+            wifiCount++;
+            detectionCount++;
+            document.getElementById('wifiCount').textContent = wifiCount;
+            document.getElementById('detectionCount').textContent = detectionCount;
+            
+            // Добавляем в список
+            const list = document.getElementById('detectionsList');
+            const time = new Date().toLocaleTimeString();
+            const item = document.createElement('div');
+            item.className = 'detection-item detection-' + 
+                (data.direction === 'ПРИБЛИЖАЕТСЯ' ? 'approaching' : 'receding');
+            item.innerHTML = `
+                <strong>${time}</strong> - 📡 Wi-Fi: ${data.direction}<br>
+                Интенсивность: ${(data.intensity * 100).toFixed(0)}% | 
+                Δd: ${data.distanceChange.toFixed(2)}м | 
+                ΔRSSI: ${data.rssiChange.toFixed(1)}dBm<br>
+                Точки: ${data.affectedAPs.join(', ')}
+            `;
+            list.insertBefore(item, list.firstChild);
+            
+            // Ограничиваем количество элементов
+            while (list.children.length > 10) {
+                list.removeChild(list.lastChild);
+            }
+            
+            // Обновляем график Wi-Fi детекций
+            wifiDetectionChart.data.labels.push(time);
+            if (data.direction === 'ПРИБЛИЖАЕТСЯ') {
+                wifiDetectionChart.data.datasets[0].data.push(data.intensity * 100);
+                wifiDetectionChart.data.datasets[1].data.push(0);
+            } else {
+                wifiDetectionChart.data.datasets[0].data.push(0);
+                wifiDetectionChart.data.datasets[1].data.push(data.intensity * 100);
+            }
+            
+            // Ограничиваем историю
+            if (wifiDetectionChart.data.labels.length > 20) {
+                wifiDetectionChart.data.labels.shift();
+                wifiDetectionChart.data.datasets[0].data.shift();
+                wifiDetectionChart.data.datasets[1].data.shift();
+            }
+            
+            wifiDetectionChart.update();
+            
+            // Обновляем график RSSI для затронутых точек
+            updateWiFiSignals(data);
+        }
+        
+        function updateWiFiMeasurements(data) {
+            const time = new Date().toLocaleTimeString();
+            
+            // Обновляем данные для каждой точки доступа
+            data.measurements.forEach(m => {
+                // Сохраняем в Map
+                wifiData.set(m.mac, {
+                    ssid: m.ssid,
+                    rssi: m.rssi,
+                    distance: m.distance
+                });
+                
+                // Ищем или создаем dataset для этой точки
+                let dataset = wifiChart.data.datasets.find(ds => ds.label === m.ssid);
+                
+                if (!dataset) {
+                    // Создаем новый dataset
+                    const colors = [
+                        'rgba(255, 99, 132, 1)',
+                        'rgba(54, 162, 235, 1)',
+                        'rgba(255, 206, 86, 1)',
+                        'rgba(75, 192, 192, 1)',
+                        'rgba(153, 102, 255, 1)',
+                        'rgba(255, 159, 64, 1)'
+                    ];
+                    const color = colors[wifiChart.data.datasets.length % colors.length];
+                    
+                    dataset = {
+                        label: m.ssid,
+                        data: [],
+                        borderColor: color,
+                        backgroundColor: color.replace('1)', '0.1)'),
+                        borderWidth: 2,
+                        fill: false,
+                        tension: 0.4
+                    };
+                    wifiChart.data.datasets.push(dataset);
+                }
+                
+                // Добавляем точку данных (RSSI)
+                dataset.data.push(m.rssi);
+                
+                // Ограничиваем историю
+                if (dataset.data.length > 30) {
+                    dataset.data.shift();
+                }
+            });
+            
+            // Обновляем метки времени
+            if (wifiChart.data.labels.length === 0 || 
+                wifiChart.data.labels[wifiChart.data.labels.length - 1] !== time) {
+                wifiChart.data.labels.push(time);
+            }
+            
+            // Ограничиваем метки
+            if (wifiChart.data.labels.length > 30) {
+                wifiChart.data.labels.shift();
+                // Удаляем первую точку из всех datasets
+                wifiChart.data.datasets.forEach(ds => {
+                    if (ds.data.length > 30) {
+                        ds.data.shift();
+                    }
+                });
+            }
+            
+            wifiChart.update('none');
+        }
+        
+        function updateWiFiSignals(data) {
+            // Эта функция теперь не нужна, так как updateWiFiMeasurements обрабатывает все
         }
         
         function updateDiagnostics(data) {

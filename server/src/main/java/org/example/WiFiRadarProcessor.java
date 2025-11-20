@@ -117,6 +117,18 @@ public class WiFiRadarProcessor {
                 addToHistory(m);
             }
             
+            // Отправляем измерения в веб-интерфейс (каждые 10 пакетов)
+            if (totalPacketsProcessed % 10 == 0 && webVisualization != null) {
+                // Собираем последние измерения от всех точек
+                List<WiFiMeasurement> latestMeasurements = new ArrayList<>();
+                measurementHistory.forEach((mac, history) -> {
+                    if (!history.isEmpty()) {
+                        latestMeasurements.add(history.get(history.size() - 1));
+                    }
+                });
+                webVisualization.sendWiFiMeasurements(latestMeasurements);
+            }
+            
             // Анализируем движение НА СЕРВЕРЕ
             MotionAnalysis analysis = analyzeMotion(measurements);
             
